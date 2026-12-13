@@ -416,6 +416,19 @@ export class FixConnection {
   }
 }
 
+/**
+ * What to look at when a Logon gets no answer. The documentation says that
+ * the server does not respond at all to a message it does not accept, so
+ * silence, or a closed connection, is what a wrong value looks like.
+ */
+function logonHint(settings: ConnectionSettings): string {
+  return (
+    'A server may stay silent, or close the connection, when it does not accept the Logon. ' +
+    'Check host, port, SenderCompID, SenderSubID and password, and TargetCompID: ' +
+    `"${settings.ids.targetCompId}" was sent, and it has to be written exactly as the FIX API window of cTrader shows it.`
+  );
+}
+
 function logonFailure(
   reason: CloseReason,
   text: string | undefined,
@@ -426,13 +439,14 @@ function logonFailure(
     case 'logon-rejected':
       return new FixLogonError(`The server refused the Logon: ${text ?? 'no reason given'}`, text);
     case 'logon-timeout':
-      return new FixTimeoutError(`No answer to Logon within ${settings.session.logonTimeoutMs} ms`);
+      return new FixTimeoutError(
+        `No answer to Logon within ${settings.session.logonTimeoutMs} ms. ${logonHint(settings)}`,
+      );
     case 'connection-lost':
       return new FixConnectionError(
         'The connection closed before the server answered the Logon' +
           (error ? `: ${error.message}` : '') +
-          '. A server may close without an answer when the Logon is not accepted; ' +
-          'check host, port, SenderCompID, SenderSubID and password.',
+          `. ${logonHint(settings)}`,
         error ? { cause: error } : undefined,
       );
     case 'logged-out':

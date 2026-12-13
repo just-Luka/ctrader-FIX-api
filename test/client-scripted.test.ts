@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import * as net from 'node:net';
 import { inspect } from 'node:util';
 import {
   CTraderFixError,
   FixBusinessRejectError,
+  FixConnectionError,
   FixInboundGapError,
   FixOrderEndedError,
   FixOrderRejectedError,
@@ -15,7 +17,14 @@ import {
   type TradeClient,
 } from '../src/index.js';
 import { rawFrame, sleep, waitFor } from './helpers.js';
-import { accepted, quoteClientFor, scriptedServer, tradeClientFor, type ScriptedServer } from './scripted-server.js';
+import {
+  SCRIPTED_ACCOUNT,
+  accepted,
+  quoteClientFor,
+  scriptedServer,
+  tradeClientFor,
+  type ScriptedServer,
+} from './scripted-server.js';
 
 // What the client does when the other side misbehaves in ways the simulator
 // never does. Each test scripts its own server.
@@ -522,5 +531,60 @@ describe('the Logout this client sends', () => {
     await trade.close();
     expect(server.of('5')).toHaveLength(1);
     expect(server.of('5')[0]!.has(58)).toBe(false);
+  });
+});
+
+describe('a Logon that gets no answer', () => {
+  /** A server that takes the Logon and either hangs up or says nothing. */
+  async function mute(hangUp: boolean): Promise<{ port: number; close(): Promise<void> }> {
+    const sockets: net.Socket[] = [];
+    const listener = net.createServer(socket => {
+      sockets.push(socket);
+      socket.on('error', () => {});
+      socket.on('data', () => {
+        if (hangUp) socket.destroy();
+      });
+    });
+    await new Promise<void>(resolve => listener.listen(0, '127.0.0.1', resolve));
+    return {
+      port: (listener.address() as net.AddressInfo).port,
+      close: () =>
+        new Promise<void>(resolve => {
+          sockets.forEach(socket => socket.destroy());
+          listener.close(() => resolve());
+        }),
+    };
+  }
+
+  it.each([
+    ['hangs up', true, FixConnectionError],
+    ['stays silent', false, FixTimeoutError],
+  ] as const)('names everything worth checking, TargetCompID included, when the server %s', async (_name, hangUp, kind) => {
+    const silent = await mute(hangUp);
+    try {
+      const { TradeClient: Client } = await import('../src/index.js');
+      const error = await Client.connect({
+        host: '127.0.0.1',
+        port: silent.port,
+        tls: false,
+        ...SCRIPTED_ACCOUNT,
+        targetCompId: 'cServer',
+        logonTimeoutMs: 200,
+      }).then(
+        client => client.close().then(() => undefined),
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(kind);
+      const message = (error as Error).message;
+      for (const word of ['host', 'port', 'SenderCompID', 'SenderSubID', 'password', 'TargetCompID']) {
+        expect(message).toContain(word);
+      }
+      // It says which TargetCompID was sent, and where the right one is shown.
+      expect(message).toContain('"cServer"');
+      expect(message).toMatch(/FIX API window/);
+      expect(message).not.toContain(SCRIPTED_ACCOUNT.password);
+    } finally {
+      await silent.close();
+    }
   });
 });

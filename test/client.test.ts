@@ -670,6 +670,9 @@ describe('answers that never come', () => {
     expect(unknown.clOrdId).toBe('lost-answer-1');
     expect(unknown.message).toMatch(/Outcome unknown/);
     expect(unknown.message).toMatch(/may have executed/);
+    // It sends the reader to both checks, and does not let one reject stand as proof.
+    expect(unknown.message).toMatch(/orderStatus\(\) and positions\(\)/);
+    expect(unknown.message).toMatch(/does not prove/);
     expect(unknown.message).not.toMatch(/fail/i);
     expect(unknown).not.toBeInstanceOf(FixTimeoutError);
     // The session is still usable, and asking is how to find out.

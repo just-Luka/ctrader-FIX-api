@@ -11,6 +11,9 @@
  *   SenderCompID begins with the environment; the examples were evidently
  *   captured without it and edited afterwards. With the prefix removed these
  *   are byte-exact real messages, and the codec is tested against them.
+ * - 'without-stray-space': the two examples of the walkthrough page print
+ *   SendingTime as "20170117- 08:03:04". With that space removed they are
+ *   byte-exact too (they already carry the two-part CompID).
  * - 'no': the numbers are wrong either way (other edits were made).
  *
  * `printedBodyLength` is tag 9 as printed; `realBodyLength` is the length of
@@ -23,7 +26,7 @@ export interface DocExample {
   text: string;
   printedBodyLength: number;
   realBodyLength: number;
-  verifies: 'as-printed' | 'without-live-prefix' | 'no';
+  verifies: 'as-printed' | 'without-live-prefix' | 'without-stray-space' | 'no';
 }
 
 export const DOC_EXAMPLES: readonly DocExample[] = [
@@ -421,7 +424,7 @@ export const DOC_EXAMPLES: readonly DocExample[] = [
     text: '8=FIX.4.4|9=126|35=A|49=theBroker.12345|56=CSERVER|34=1|52=20170117- 08:03:04|57=TRADE|50=any_string|98=0|108=30|141=Y|553=12345|554=passw0rd!|10=131|',
     printedBodyLength: 126,
     realBodyLength: 127,
-    verifies: 'no',
+    verifies: 'without-stray-space',
   },
   {
     page: 'https://help.ctrader.com/fix/sending-and-receiving-messages/#overview-of-fix-communication',
@@ -430,6 +433,6 @@ export const DOC_EXAMPLES: readonly DocExample[] = [
     text: '8=FIX.4.4|9=106|35=A|34=1|49=CSERVER|50=TRADE|52=20170117- 08:03:04.509|56=theBroker.12345|57=any_string|98=0|108=30|141=Y|10=066|',
     printedBodyLength: 106,
     realBodyLength: 107,
-    verifies: 'no',
+    verifies: 'without-stray-space',
   },
 ];

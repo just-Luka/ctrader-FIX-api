@@ -256,8 +256,14 @@ export class TradeClient extends FixClient {
 
   /**
    * Order Status Request (35=H): the current state of the order with this
-   * ClOrdID. Rejects with `FixBusinessRejectError` when the server does not
-   * know it. This is the call to make after a `FixOutcomeUnknownError`.
+   * ClOrdID. Rejects with `FixBusinessRejectError` when the server answers
+   * that it finds no such order.
+   *
+   * After a `FixOutcomeUnknownError` this is the first call to make, and not
+   * the only one. A reject here does not prove that the order was never
+   * executed: it is not documented whether the server still finds an order
+   * that was filled or cancelled at once. Compare `positions()` as well
+   * before sending anything again.
    */
   orderStatus(clOrdId: string, side?: Side): Promise<ExecutionReport> {
     return this.attempt(() => {

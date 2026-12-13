@@ -26,7 +26,8 @@ describe('example messages from the official documentation', () => {
     ]);
     expect(DOC_EXAMPLES.filter(example => example.verifies === 'as-printed')).toHaveLength(0);
     expect(DOC_EXAMPLES.filter(example => example.verifies === 'without-live-prefix')).toHaveLength(28);
-    expect(DOC_EXAMPLES.filter(example => example.verifies === 'no')).toHaveLength(17);
+    expect(DOC_EXAMPLES.filter(example => example.verifies === 'without-stray-space')).toHaveLength(2);
+    expect(DOC_EXAMPLES.filter(example => example.verifies === 'no')).toHaveLength(15);
   });
 
   describe.each(DOC_EXAMPLES.map((example, index) => ({ ...example, index })))('#$index $title', example => {
@@ -79,9 +80,26 @@ describe('example messages from the official documentation', () => {
         const fields = payload(decodeMessage(captured).fields);
         expect(encodeMessage(fields).equals(captured)).toBe(true);
       });
+    } else if (example.verifies === 'without-stray-space') {
+      // The walkthrough page prints SendingTime as "20170117- 08:03:04".
+      expect(example.text).toContain('- ');
+      const captured = wire(example.text.replace('- ', '-'));
+
+      it('verifies byte for byte once the stray space in SendingTime is taken out', () => {
+        const message = decodeMessage(captured);
+        expect(message.getInt(9)).toBe(example.printedBodyLength);
+        expect(new FrameSplitter().push(captured)).toEqual([{ kind: 'frame', frame: captured }]);
+      });
+
+      it('is reproduced exactly by the encoder from its fields', () => {
+        const fields = payload(decodeMessage(captured).fields);
+        expect(encodeMessage(fields).equals(captured)).toBe(true);
+      });
     } else {
-      it('does not verify with "live." taken out either', () => {
+      it('does not verify with "live." or a stray space taken out either', () => {
         expect(() => decodeMessage(wire(example.text.replace('live.', '')))).toThrow();
+        expect(() => decodeMessage(wire(example.text.replace('- ', '-')))).toThrow();
+        expect(() => decodeMessage(wire(example.text.replace('live.', '').replace('- ', '-')))).toThrow();
       });
     }
   });

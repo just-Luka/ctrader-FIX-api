@@ -159,7 +159,7 @@ export class FixInboundGapError extends CTraderFixError {
         : 'the session ended before the server sent them again';
     const held =
       fields.discarded.length === 0
-        ? 'None of them had reached this client.'
+        ? 'No message that had arrived and been held back is among them.'
         : `Received ahead of sequence and not passed on: ${fields.discarded
             .map(entry => `${entry.seqNum} (35=${entry.msgType})`)
             .join(', ')}${fields.discardedMore ? ' and more' : ''}.`;
@@ -194,7 +194,12 @@ export class FixTimeoutError extends CTraderFixError {
 /**
  * An order, cancel or replace request was sent and no answer was seen. The
  * request was not confirmed and not refused: the server may have executed it.
- * Ask with `orderStatus(clOrdId)` or `positions()` before sending it again.
+ *
+ * Before sending it again, ask with `orderStatus(clOrdId)` and compare
+ * `positions()` with what you had. Use both: a reject from `orderStatus()`
+ * says only that the server finds no order under that id now. It is not
+ * proof that the order was never executed; whether an order that was filled
+ * at once can still be found that way is not documented.
  */
 export class FixOutcomeUnknownError extends CTraderFixError {
   override name = 'FixOutcomeUnknownError';
@@ -209,7 +214,8 @@ export class FixOutcomeUnknownError extends CTraderFixError {
   constructor(clOrdId: string, cause: 'timeout' | 'disconnected' | 'not-resent', detail: string) {
     super(
       `Outcome unknown for ClOrdID ${clOrdId}: ${detail}. ` +
-        'The server may have executed the request. Check with orderStatus() or positions() before sending it again.',
+        'The server may have executed the request. Before sending it again, check orderStatus() and positions(); ' +
+          'a reject from orderStatus() alone does not prove that it was not executed.',
     );
     this.clOrdId = clOrdId;
     this.cause = cause;

@@ -24,10 +24,11 @@ export type Environment = 'demo' | 'live';
 export type SessionKind = 'QUOTE' | 'TRADE';
 
 /**
- * Ports of the cTrader FIX API. They are not in the Rules of Engagement; they
- * come from Spotware's forum post and samples (see docs/protocol-notes.md).
- * The FIX API window of the cTrader application shows the values for an
- * account, and those are the ones to trust.
+ * Ports of the cTrader FIX API. The Rules of Engagement name none; these are
+ * the numbers in the picture of the FIX API window in Spotware's
+ * documentation (see docs/protocol-notes.md). The FIX API window of the
+ * cTrader application shows the values for an account, and those are the
+ * ones to trust.
  */
 export const DEFAULT_PORTS: Readonly<Record<SessionKind, { plain: number; tls: number }>> = {
   QUOTE: { plain: 5201, tls: 5211 },
@@ -45,13 +46,21 @@ export interface ClientOptions {
   tlsOptions?: tls.ConnectionOptions;
   /** SenderCompID (49): `<environment>.<broker id>.<account number>`, for example `demo.somebroker.1234567`. */
   senderCompId: string;
-  /** Password (554) of the FIX API credentials. */
+  /**
+   * Password (554) of the FIX API credentials. Like every value sent, it may
+   * hold the characters U+0000 to U+00FF except U+0001; `connect()` rejects
+   * anything else before a byte is sent.
+   */
   password: string;
   /** Username (553): the account number. Defaults to the last part of `senderCompId`. */
   username?: string;
   /** SenderSubID (50). Defaults to `QUOTE` on the price connection and `TRADE` on the trade connection. */
   senderSubId?: string;
-  /** TargetCompID (56). Defaults to `CSERVER`. */
+  /**
+   * TargetCompID (56). Defaults to `CSERVER`, the value the Rules of
+   * Engagement give. Spotware's picture of the FIX API window writes it
+   * `cServer`; pass it exactly as your own window shows it.
+   */
   targetCompId?: string;
   /** HeartBtInt (108) in seconds. Defaults to 30. 0 turns heartbeats off. */
   heartbeatIntervalSec?: number;
