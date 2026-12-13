@@ -3,7 +3,7 @@ import type { FixField, FixMessage } from '../codec/message.js';
 import { MsgType, Tag } from '../codec/tags.js';
 import { formatUtcTimestamp } from '../codec/time.js';
 import { CTraderFixError, FixOrderCancelRejectError, FixRequestFailedError } from '../errors.js';
-import { FixClient, checkFixText, type ClientOptions } from './client.js';
+import { FixClient, checkFixText, settleCollected, type ClientOptions, type Collected } from './client.js';
 import { FixOrderRejectedError } from './errors.js';
 import { parseExecutionReport, parsePositionReport, symbolIdOf } from './mapping.js';
 import type { ExecutionReport, OrderType, Position, Side } from './types.js';
@@ -268,6 +268,12 @@ export class TradeClient extends FixClient {
    * The documentation says the server answers with a Business Message Reject
    * when it finds no orders; this method then rejects with
    * `FixBusinessRejectError`, whose `text` is the server's own.
+   *
+   * Resolves once as many reports have arrived as the server announced in
+   * TotNumReports (911). If fewer arrive in time, it rejects with
+   * `FixTimeoutError`, whose `partial` holds them: the list is incomplete.
+   * Only when no report carried a total does it resolve, at the end of the
+   * wait, with what arrived.
    */
   massStatus(options: { issuedBefore?: Date } = {}): Promise<ExecutionReport[]> {
     return this.attempt(() => {
@@ -286,13 +292,9 @@ export class TradeClient extends FixClient {
         changesState: false,
         msgType: MsgType.OrderMassStatusRequest,
         body,
-        data: [] as ExecutionReport[],
-        // Reports without TotNumReports give no way to know which is the
-        // last; hand over what has arrived when the wait is over.
-        onTimeout: pending => {
-          const collected = pending.data as ExecutionReport[];
-          return collected.length > 0 ? { value: collected } : undefined;
-        },
+        data: { items: [] } satisfies Collected<ExecutionReport>,
+        onTimeout: pending =>
+          settleCollected('OrderMassStatusRequest', pending.data as Collected<ExecutionReport>, this.requestTimeoutMs),
       });
     });
   }
@@ -300,6 +302,12 @@ export class TradeClient extends FixClient {
   /**
    * Request for Positions (35=AN): the open positions of the account, or the
    * one with `positionId`. Resolves with an empty list when there are none.
+   *
+   * Resolves once as many reports have arrived as the server announced in
+   * TotalNumPosReports (727). If fewer arrive in time, it rejects with
+   * `FixTimeoutError`, whose `partial` holds them: the list is incomplete.
+   * Only when no report carried a total does it resolve, at the end of the
+   * wait, with what arrived.
    */
   positions(options: { positionId?: string } = {}): Promise<Position[]> {
     return this.attempt(() => {
@@ -315,11 +323,9 @@ export class TradeClient extends FixClient {
         changesState: false,
         msgType: MsgType.RequestForPositions,
         body,
-        data: [] as Position[],
-        onTimeout: pending => {
-          const collected = pending.data as Position[];
-          return collected.length > 0 ? { value: collected } : undefined;
-        },
+        data: { items: [] } satisfies Collected<Position>,
+        onTimeout: pending =>
+          settleCollected('RequestForPositions', pending.data as Collected<Position>, this.requestTimeoutMs),
       });
     });
   }
@@ -373,10 +379,13 @@ export class TradeClient extends FixClient {
     const massId = report.execType === 'ORDER_STATUS' ? report.massStatusReqId : report.raw.get(Tag.MassStatusReqID);
     const mass = massId === undefined ? undefined : this.pendingRequest(`mass:${massId}`);
     if (mass !== undefined) {
-      const collected = mass.data as ExecutionReport[];
-      collected.push(report);
+      const collected = mass.data as Collected<ExecutionReport>;
+      collected.items.push(report);
       const total = report.raw.getInt(Tag.TotNumReports);
-      if (total !== undefined && collected.length >= total) this.resolvePending(mass.key, collected);
+      if (total !== undefined) collected.total = total;
+      if (collected.total !== undefined && collected.items.length >= collected.total) {
+        this.resolvePending(mass.key, collected.items);
+      }
     } else if (report.clOrdId !== undefined) {
       const key = `ord:${report.clOrdId}`;
       const pending = this.pendingRequest(key);
@@ -430,14 +439,19 @@ export class TradeClient extends FixClient {
       this.rejectPending(key, new FixRequestFailedError(MsgType.PositionReport, result, message.get(Tag.Text)));
       return;
     }
-    const collected = pending.data as Position[];
+    const collected = pending.data as Collected<Position>;
     try {
-      collected.push(parsePositionReport(message));
+      collected.items.push(parsePositionReport(message));
+      const total = message.getInt(Tag.TotalNumPosReports);
+      if (total !== undefined) collected.total = total;
     } catch (error) {
       this.rejectPending(key, error as Error);
       return;
     }
-    const total = message.getInt(Tag.TotalNumPosReports);
-    if (total === undefined || collected.length >= total) this.resolvePending(key, collected);
+    // Without TotalNumPosReports there is no telling which report is the
+    // last one: the request then settles when its wait is over.
+    if (collected.total !== undefined && collected.items.length >= collected.total) {
+      this.resolvePending(key, collected.items);
+    }
   }
 }

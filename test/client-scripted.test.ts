@@ -230,3 +230,72 @@ describe('a session Reject', () => {
     expect(seen.errors[0]).toBeInstanceOf(FixSessionRejectError);
   });
 });
+
+describe('an answer made of several messages', () => {
+  const position = (request: import('../src/index.js').FixMessage, id: string, total?: string): Array<[number, string]> => [
+    [55, '1'],
+    [710, request.get(710)!],
+    [721, id],
+    ...(total === undefined ? [] : ([[727, total]] as Array<[number, string]>)),
+    [728, '0'],
+    [730, '1.1'],
+    [702, '1'],
+    [704, '1000'],
+    [705, '0'],
+  ];
+  const status = (request: import('../src/index.js').FixMessage, orderId: string, total?: string): Array<[number, string]> => [
+    [37, orderId],
+    [39, '0'],
+    [150, 'I'],
+    [584, request.get(584)!],
+    ...(total === undefined ? [] : ([[911, total]] as Array<[number, string]>)),
+  ];
+
+  it('is not passed off as complete when fewer arrive than the server announced', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'AN') for (const id of ['101', '102']) s.send('AP', position(message, id, '3'));
+      if (message.msgType === 'AF') s.send('8', status(message, '5', '4'));
+    });
+    trade = await tradeClientFor(server, { requestTimeoutMs: 300 });
+
+    const positions = await trade.positions().then(() => undefined, (reason: unknown) => reason);
+    expect(positions).toBeInstanceOf(FixTimeoutError);
+    expect((positions as FixTimeoutError).message).toMatch(/2 of 3/);
+    expect(((positions as FixTimeoutError).partial as Array<{ positionId: string }>).map(item => item.positionId)).toEqual(['101', '102']);
+
+    const orders = await trade.massStatus().then(() => undefined, (reason: unknown) => reason);
+    expect(orders).toBeInstanceOf(FixTimeoutError);
+    expect((orders as FixTimeoutError).message).toMatch(/1 of 4/);
+    expect((orders as FixTimeoutError).partial).toHaveLength(1);
+  });
+
+  it('resolves as soon as the announced number has arrived', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'AN') for (const id of ['101', '102', '103']) s.send('AP', position(message, id, '3'));
+      if (message.msgType === 'AF') for (const id of ['5', '6']) s.send('8', status(message, id, '2'));
+    });
+    trade = await tradeClientFor(server, { requestTimeoutMs: 2000 });
+    const started = Date.now();
+    expect(await trade.positions()).toHaveLength(3);
+    expect(await trade.massStatus()).toHaveLength(2);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it('is handed over when the wait ends, if the server never said how many to expect', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'AN') for (const id of ['101', '102']) s.send('AP', position(message, id));
+      if (message.msgType === 'AF') for (const id of ['5', '6', '7']) s.send('8', status(message, id));
+    });
+    trade = await tradeClientFor(server, { requestTimeoutMs: 300 });
+    expect((await trade.positions()).map(item => item.positionId)).toEqual(['101', '102']);
+    expect(await trade.massStatus()).toHaveLength(3);
+  });
+
+  it('times out plainly when nothing arrives at all', async () => {
+    server = await scriptedServer();
+    trade = await tradeClientFor(server, { requestTimeoutMs: 200 });
+    const error = await trade.positions().then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixTimeoutError);
+    expect((error as FixTimeoutError).partial).toBeUndefined();
+  });
+});

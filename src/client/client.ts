@@ -117,6 +117,37 @@ export function createIdGenerator(prefix?: string): () => string {
   };
 }
 
+/** What has arrived of an answer that comes as several messages. */
+export interface Collected<T> {
+  items: T[];
+  /** How many messages the server said the answer has, once it has said so. */
+  total?: number;
+}
+
+/**
+ * What to do with a collected answer when the wait is over. If the server
+ * announced a number and fewer arrived, the list is known to be incomplete
+ * and the request fails, carrying what did arrive. If it never announced
+ * one, there is no way to tell which message is the last, and what arrived
+ * is the answer. Nothing at all is an ordinary timeout.
+ */
+export function settleCollected<T>(
+  label: string,
+  collected: Collected<T>,
+  timeoutMs: number,
+): { value: T[] } | { error: Error } | undefined {
+  const { items, total } = collected;
+  if (total !== undefined && items.length < total) {
+    return {
+      error: new FixTimeoutError(
+        `${label}: ${items.length} of ${total} announced messages arrived within ${timeoutMs} ms; the list is incomplete`,
+        items,
+      ),
+    };
+  }
+  return items.length > 0 ? { value: items } : undefined;
+}
+
 /** A request that waits for its answer. */
 export interface PendingRequest {
   /** Unique key: request kind and id. */
@@ -144,8 +175,11 @@ interface RequestSpec {
   msgType: string;
   body: readonly FixField[];
   data?: unknown;
-  /** Called when the timeout fires. Return a value to resolve with it instead of rejecting. */
-  onTimeout?: (pending: PendingRequest) => { value: unknown } | undefined;
+  /**
+   * Called when the timeout fires. Return a value to resolve with it, or an
+   * error to reject with it, instead of the usual timeout error.
+   */
+  onTimeout?: (pending: PendingRequest) => { value: unknown } | { error: Error } | undefined;
 }
 
 /**
@@ -330,8 +364,10 @@ export abstract class FixClient {
         if (entry === undefined) return;
         const replacement = spec.onTimeout?.(entry);
         this.pending.delete(spec.key);
-        if (replacement !== undefined) {
+        if (replacement !== undefined && 'value' in replacement) {
           entry.resolve(replacement.value);
+        } else if (replacement !== undefined) {
+          entry.reject(replacement.error);
         } else if (spec.changesState) {
           entry.reject(
             new FixOutcomeUnknownError(spec.refId, 'timeout', `no answer to ${spec.label} within ${timeoutMs} ms`),

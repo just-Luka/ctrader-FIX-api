@@ -120,6 +120,17 @@ export class FixLogonError extends CTraderFixError {
  */
 export class FixTimeoutError extends CTraderFixError {
   override name = 'FixTimeoutError';
+  /**
+   * For an answer made of several messages (positions, mass status): what
+   * had arrived when the wait ended, fewer than the server announced. The
+   * list is incomplete; it is here so that nothing received is thrown away.
+   */
+  readonly partial?: readonly unknown[];
+
+  constructor(message: string, partial?: readonly unknown[]) {
+    super(message);
+    if (partial !== undefined) this.partial = partial;
+  }
 }
 
 /**
