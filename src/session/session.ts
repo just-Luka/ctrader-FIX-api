@@ -1,0 +1,594 @@
+import { formatUtcTimestamp } from '../codec/time.js';
+import type { FixField, FixMessage } from '../codec/message.js';
+import { BEGIN_STRING, MsgType, Tag } from '../codec/tags.js';
+
+/**
+ * The FIX session of an initiator (the client side) as a pure state machine.
+ *
+ * `step(config, state, input)` returns the next state and a list of actions.
+ * It reads no clock, opens no socket and keeps no hidden state: the time is
+ * part of every input, and sending bytes is something the caller does when it
+ * sees a `send` action. That makes every path testable as a table.
+ *
+ * The rules follow FIX 4.4 where Spotware's documentation uses them. Choices
+ * made where that documentation is silent are listed in docs/protocol-notes.md.
+ */
+
+export type SessionStatus = 'disconnected' | 'logon-sent' | 'active' | 'logout-sent';
+
+export interface SessionConfig {
+  /** Our SenderCompID (49); inbound messages must carry it as TargetCompID (56). */
+  readonly senderCompId: string;
+  /** The server's CompID (56 on what we send, 49 on what we receive). */
+  readonly targetCompId: string;
+  /** HeartBtInt (108) in whole seconds. 0 turns heartbeats and silence checks off. */
+  readonly heartbeatIntervalSec: number;
+  /** Send ResetSeqNumFlag (141=Y) and start both directions at 1. */
+  readonly resetSeqNum: boolean;
+  /** How long to wait for the answer to Logon. */
+  readonly logonTimeoutMs: number;
+  /** How long to wait for the answer to Logout. */
+  readonly logoutTimeoutMs: number;
+  /** How long to wait for a requested resend to close a gap. */
+  readonly resendTimeoutMs: number;
+}
+
+export interface SessionState {
+  readonly status: SessionStatus;
+  /** Sequence number the next message we send will carry. */
+  readonly nextOutSeq: number;
+  /** Sequence number we expect on the next message we receive. */
+  readonly nextInSeq: number;
+  /** Agreed heartbeat interval in milliseconds. */
+  readonly heartbeatIntervalMs: number;
+  /** When `status` last changed. */
+  readonly statusSince: number;
+  readonly lastSentAt: number;
+  readonly lastReceivedAt: number;
+  /** The TestRequest we are waiting on, if any. */
+  readonly testRequest: { readonly id: string; readonly sentAt: number } | null;
+  /** Counter behind TestReqID, which the documentation wants incremental. */
+  readonly testRequestCount: number;
+  /**
+   * An open gap in what we received: we asked for a resend from `from` and
+   * have seen sequence numbers up to `highestSeen`.
+   */
+  readonly gap: { readonly from: number; readonly highestSeen: number; readonly requestedAt: number } | null;
+}
+
+export type DisconnectReason =
+  /** The server answered Logon with Logout; `text` is its Text (58). */
+  | 'logon-rejected'
+  /** No answer to Logon in time. */
+  | 'logon-timeout'
+  /** Something other than Logon or Logout answered our Logon. */
+  | 'unexpected-message'
+  /** We sent Logout and the server confirmed it. */
+  | 'logged-out'
+  /** We sent Logout and no confirmation came in time. */
+  | 'logout-timeout'
+  /** The server sent Logout on its own; `text` is its Text (58). */
+  | 'server-logout'
+  /** Nothing was received, and a TestRequest went unanswered. */
+  | 'heartbeat-timeout'
+  /** A message arrived with a sequence number lower than expected and without PossDupFlag. */
+  | 'sequence-too-low'
+  /** A requested resend did not close the gap in time. */
+  | 'resend-timeout'
+  /** SenderCompID or TargetCompID of a received message is not ours. */
+  | 'compid-mismatch'
+  /** A received message has no usable BeginString or MsgSeqNum. */
+  | 'invalid-message';
+
+/** A message for the caller to put on the wire. */
+export interface OutboundMessage {
+  readonly msgType: string;
+  readonly seqNum: number;
+  /** Body fields, in sending order, without the standard header. */
+  readonly body: readonly FixField[];
+  /** Send with PossDupFlag (43=Y) and OrigSendingTime (122). */
+  readonly possDup?: boolean;
+}
+
+export type SessionInput =
+  /** The socket is open: send Logon. Credentials travel here, not in the state. */
+  | { type: 'connected'; now: number; username?: string; password?: string }
+  /** A whole, verified message arrived. */
+  | { type: 'message'; now: number; message: FixMessage }
+  /** A frame arrived that failed its length or checksum check. */
+  | { type: 'garbled'; now: number }
+  /** The application wants to send a message. */
+  | { type: 'send'; now: number; msgType: string; body: readonly FixField[] }
+  /** Time has passed. Feed this regularly. */
+  | { type: 'tick'; now: number }
+  /** The application wants to end the session. */
+  | { type: 'logout'; now: number }
+  /** The socket closed. */
+  | { type: 'disconnected'; now: number };
+
+export type SessionAction =
+  | { type: 'send'; out: OutboundMessage }
+  /** An application message, in sequence, for the layer above. */
+  | { type: 'deliver'; message: FixMessage; possDup: boolean }
+  /** The server accepted our Logon. */
+  | { type: 'logged-on'; heartbeatIntervalSec: number }
+  /** The server sent a session-level Reject (35=3). */
+  | {
+      type: 'session-reject';
+      refSeqNum?: number;
+      refTagId?: number;
+      refMsgType?: string;
+      reason?: string;
+      text?: string;
+    }
+  /**
+   * The server asked us to resend `beginSeqNo..endSeqNo`. We answered with a
+   * gap fill instead: nothing in that range is sent a second time.
+   */
+  | { type: 'outbound-gap-fill'; beginSeqNo: number; endSeqNo: number }
+  /** Close the socket. The session is over. */
+  | { type: 'disconnect'; reason: DisconnectReason; text?: string }
+  /** A `send` input came while the session was not active; nothing was sent. */
+  | { type: 'send-refused'; msgType: string; status: SessionStatus }
+  /** Something worth logging that needs no reaction. */
+  | { type: 'warning'; text: string };
+
+export interface SessionStep {
+  state: SessionState;
+  actions: SessionAction[];
+}
+
+/** The state before the socket is open. */
+export function initialSessionState(
+  config: SessionConfig,
+  now = 0,
+  sequence: { nextOutSeq?: number; nextInSeq?: number } = {},
+): SessionState {
+  return {
+    status: 'disconnected',
+    nextOutSeq: sequence.nextOutSeq ?? 1,
+    nextInSeq: sequence.nextInSeq ?? 1,
+    heartbeatIntervalMs: config.heartbeatIntervalSec * 1000,
+    statusSince: now,
+    lastSentAt: now,
+    lastReceivedAt: now,
+    testRequest: null,
+    testRequestCount: 0,
+    gap: null,
+  };
+}
+
+/** Silence allowed before a TestRequest: the interval plus 20 percent, as FIX suggests. */
+function grace(heartbeatIntervalMs: number): number {
+  return heartbeatIntervalMs + heartbeatIntervalMs / 5;
+}
+
+type Draft = { -readonly [K in keyof SessionState]: SessionState[K] };
+
+function safeInt(message: FixMessage, tag: number): number | undefined {
+  try {
+    return message.getInt(tag);
+  } catch {
+    return undefined;
+  }
+}
+
+function sameId(a: string | undefined, b: string): boolean {
+  return a !== undefined && a.toLowerCase() === b.toLowerCase();
+}
+
+export function step(config: SessionConfig, state: SessionState, input: SessionInput): SessionStep {
+  const s: Draft = { ...state };
+  const actions: SessionAction[] = [];
+  const now = input.now;
+
+  const send = (msgType: string, body: readonly FixField[]): number => {
+    const seqNum = s.nextOutSeq;
+    s.nextOutSeq = seqNum + 1;
+    s.lastSentAt = now;
+    actions.push({ type: 'send', out: { msgType, seqNum, body } });
+    return seqNum;
+  };
+  const setStatus = (status: SessionStatus): void => {
+    s.status = status;
+    s.statusSince = now;
+  };
+  const disconnect = (reason: DisconnectReason, text?: string): void => {
+    setStatus('disconnected');
+    s.testRequest = null;
+    s.gap = null;
+    actions.push(text === undefined ? { type: 'disconnect', reason } : { type: 'disconnect', reason, text });
+  };
+  const closeGapIfFilled = (): void => {
+    if (s.gap !== null && s.nextInSeq > s.gap.highestSeen) s.gap = null;
+  };
+  /** A message arrived ahead of sequence: ask once for everything from the expected number on. */
+  const openGap = (seqNum: number): void => {
+    if (s.gap === null) {
+      s.gap = { from: s.nextInSeq, highestSeen: seqNum, requestedAt: now };
+      // EndSeqNo 0 means "everything after BeginSeqNo" in FIX 4.4.
+      send(MsgType.ResendRequest, [
+        [Tag.BeginSeqNo, String(s.nextInSeq)],
+        [Tag.EndSeqNo, '0'],
+      ]);
+    } else if (seqNum > s.gap.highestSeen) {
+      s.gap = { ...s.gap, highestSeen: seqNum };
+    }
+  };
+  /** The server wants messages again. Orders are never sent twice: fill the range with a gap fill. */
+  const answerResendRequest = (message: FixMessage): void => {
+    const begin = safeInt(message, Tag.BeginSeqNo);
+    if (begin === undefined || begin < 1) {
+      send(MsgType.Reject, [
+        [Tag.RefSeqNum, String(message.seqNum ?? 0)],
+        [Tag.Text, 'Required tag missing'],
+        [Tag.RefTagID, String(Tag.BeginSeqNo)],
+        [Tag.RefMsgType, MsgType.ResendRequest],
+        [Tag.SessionRejectReason, '1'],
+      ]);
+      return;
+    }
+    if (begin >= s.nextOutSeq) {
+      actions.push({
+        type: 'warning',
+        text: `ResendRequest from ${begin} ignored: the next sequence number to send is ${s.nextOutSeq}`,
+      });
+      return;
+    }
+    // A gap fill carries the sequence number of the first message it replaces
+    // and does not use up a new one.
+    s.lastSentAt = now;
+    actions.push({
+      type: 'send',
+      out: {
+        msgType: MsgType.SequenceReset,
+        seqNum: begin,
+        possDup: true,
+        body: [
+          [Tag.GapFillFlag, 'Y'],
+          [Tag.NewSeqNo, String(s.nextOutSeq)],
+        ],
+      },
+    });
+    actions.push({ type: 'outbound-gap-fill', beginSeqNo: begin, endSeqNo: s.nextOutSeq - 1 });
+  };
+  const handleLogout = (message: FixMessage): void => {
+    const text = message.get(Tag.Text);
+    if (s.status === 'logout-sent') {
+      disconnect('logged-out', text);
+    } else {
+      send(MsgType.Logout, []);
+      disconnect('server-logout', text);
+    }
+  };
+
+  switch (input.type) {
+    case 'connected': {
+      if (config.resetSeqNum) {
+        s.nextOutSeq = 1;
+        s.nextInSeq = 1;
+      }
+      s.heartbeatIntervalMs = config.heartbeatIntervalSec * 1000;
+      s.lastReceivedAt = now;
+      s.testRequest = null;
+      s.gap = null;
+      setStatus('logon-sent');
+      const body: FixField[] = [
+        [Tag.EncryptMethod, '0'],
+        [Tag.HeartBtInt, String(config.heartbeatIntervalSec)],
+      ];
+      if (config.resetSeqNum) body.push([Tag.ResetSeqNumFlag, 'Y']);
+      if (input.username !== undefined) body.push([Tag.Username, input.username]);
+      if (input.password !== undefined) body.push([Tag.Password, input.password]);
+      send(MsgType.Logon, body);
+      break;
+    }
+
+    case 'send': {
+      if (s.status !== 'active') {
+        actions.push({ type: 'send-refused', msgType: input.msgType, status: s.status });
+        break;
+      }
+      send(input.msgType, input.body);
+      break;
+    }
+
+    case 'logout': {
+      if (s.status === 'active') {
+        send(MsgType.Logout, []);
+        setStatus('logout-sent');
+      } else if (s.status === 'logon-sent') {
+        disconnect('logged-out');
+      }
+      break;
+    }
+
+    case 'disconnected': {
+      setStatus('disconnected');
+      s.testRequest = null;
+      s.gap = null;
+      break;
+    }
+
+    case 'garbled': {
+      // FIX: a garbled message is ignored and the expected sequence number is
+      // left alone, so the next good message shows up as a gap. The bytes
+      // still prove that the line is alive.
+      if (s.status !== 'disconnected') {
+        s.lastReceivedAt = now;
+        actions.push({ type: 'warning', text: 'A garbled frame was ignored' });
+      }
+      break;
+    }
+
+    case 'tick': {
+      if (s.status === 'logon-sent') {
+        if (now - s.statusSince >= config.logonTimeoutMs) disconnect('logon-timeout');
+        break;
+      }
+      if (s.status === 'logout-sent') {
+        if (now - s.statusSince >= config.logoutTimeoutMs) disconnect('logout-timeout');
+        break;
+      }
+      if (s.status !== 'active') break;
+      if (s.gap !== null && now - s.gap.requestedAt >= config.resendTimeoutMs) {
+        disconnect('resend-timeout');
+        break;
+      }
+      const interval = s.heartbeatIntervalMs;
+      if (interval <= 0) break;
+      if (s.testRequest !== null) {
+        if (now - s.testRequest.sentAt >= grace(interval)) {
+          disconnect('heartbeat-timeout');
+          break;
+        }
+      } else if (now - s.lastReceivedAt >= grace(interval)) {
+        const id = String(s.testRequestCount + 1);
+        s.testRequestCount += 1;
+        s.testRequest = { id, sentAt: now };
+        send(MsgType.TestRequest, [[Tag.TestReqID, id]]);
+      }
+      if (now - s.lastSentAt >= interval) send(MsgType.Heartbeat, []);
+      break;
+    }
+
+    case 'message': {
+      const message = input.message;
+      if (s.status === 'disconnected') {
+        actions.push({ type: 'warning', text: 'A message arrived while disconnected and was ignored' });
+        break;
+      }
+      // Any traffic proves the line is alive. Spotware notes that the quote
+      // session may not answer with heartbeats while prices are streaming.
+      s.lastReceivedAt = now;
+      s.testRequest = null;
+
+      const msgType = message.msgType;
+      const seqNum = message.seqNum;
+      if (message.get(Tag.BeginString) !== BEGIN_STRING || seqNum === undefined || msgType === '') {
+        send(MsgType.Logout, [[Tag.Text, 'Invalid BeginString, MsgType or MsgSeqNum']]);
+        disconnect('invalid-message', 'A message without a valid BeginString, MsgType or MsgSeqNum was received');
+        break;
+      }
+      if (
+        !sameId(message.get(Tag.SenderCompID), config.targetCompId) ||
+        !sameId(message.get(Tag.TargetCompID), config.senderCompId)
+      ) {
+        if (s.status === 'active') {
+          send(MsgType.Reject, [
+            [Tag.RefSeqNum, String(seqNum)],
+            [Tag.Text, 'CompID problem'],
+            [Tag.RefMsgType, msgType],
+            [Tag.SessionRejectReason, '9'],
+          ]);
+          send(MsgType.Logout, [[Tag.Text, 'CompID problem']]);
+        }
+        disconnect(
+          'compid-mismatch',
+          `Received SenderCompID ${message.get(Tag.SenderCompID) ?? '(none)'} and TargetCompID ` +
+            `${message.get(Tag.TargetCompID) ?? '(none)'}; expected ${config.targetCompId} and ${config.senderCompId}`,
+        );
+        break;
+      }
+      const possDup = message.get(Tag.PossDupFlag) === 'Y';
+
+      // --- Waiting for the answer to our Logon -----------------------------
+      if (s.status === 'logon-sent') {
+        if (msgType === MsgType.Logout) {
+          disconnect('logon-rejected', message.get(Tag.Text));
+          break;
+        }
+        if (msgType !== MsgType.Logon) {
+          disconnect('unexpected-message', `Expected Logon (35=A) but received 35=${msgType}`);
+          break;
+        }
+        const serverReset = message.get(Tag.ResetSeqNumFlag) === 'Y';
+        const interval = safeInt(message, Tag.HeartBtInt);
+        if (interval !== undefined && interval >= 0 && interval * 1000 !== s.heartbeatIntervalMs) {
+          actions.push({
+            type: 'warning',
+            text: `The server answered with HeartBtInt ${interval}; using it instead of ${config.heartbeatIntervalSec}`,
+          });
+          s.heartbeatIntervalMs = interval * 1000;
+        }
+        if (config.resetSeqNum || serverReset) {
+          if (seqNum !== 1) {
+            actions.push({ type: 'warning', text: `Logon after a sequence reset carried MsgSeqNum ${seqNum}, not 1` });
+          }
+          s.nextInSeq = seqNum + 1;
+          setStatus('active');
+          actions.push({ type: 'logged-on', heartbeatIntervalSec: s.heartbeatIntervalMs / 1000 });
+          break;
+        }
+        if (seqNum < s.nextInSeq && !possDup) {
+          send(MsgType.Logout, [
+            [Tag.Text, `MsgSeqNum too low, expecting ${s.nextInSeq} but received ${seqNum}`],
+          ]);
+          disconnect('sequence-too-low', `Logon carried MsgSeqNum ${seqNum}; expected ${s.nextInSeq}`);
+          break;
+        }
+        setStatus('active');
+        actions.push({ type: 'logged-on', heartbeatIntervalSec: s.heartbeatIntervalMs / 1000 });
+        if (seqNum > s.nextInSeq) openGap(seqNum);
+        else if (seqNum === s.nextInSeq) s.nextInSeq = seqNum + 1;
+        break;
+      }
+
+      // --- Active, or waiting for the answer to our Logout -----------------
+
+      if (msgType === MsgType.SequenceReset) {
+        const newSeqNo = safeInt(message, Tag.NewSeqNo);
+        const gapFill = message.get(Tag.GapFillFlag) === 'Y';
+        if (newSeqNo === undefined) {
+          send(MsgType.Reject, [
+            [Tag.RefSeqNum, String(seqNum)],
+            [Tag.Text, 'Required tag missing'],
+            [Tag.RefTagID, String(Tag.NewSeqNo)],
+            [Tag.RefMsgType, MsgType.SequenceReset],
+            [Tag.SessionRejectReason, '1'],
+          ]);
+          if (seqNum === s.nextInSeq) s.nextInSeq = seqNum + 1;
+          break;
+        }
+        const rejectLowering = (): void => {
+          send(MsgType.Reject, [
+            [Tag.RefSeqNum, String(seqNum)],
+            [Tag.Text, `SequenceReset may not lower the sequence number: expecting ${s.nextInSeq}, NewSeqNo is ${newSeqNo}`],
+            [Tag.RefTagID, String(Tag.NewSeqNo)],
+            [Tag.RefMsgType, MsgType.SequenceReset],
+            [Tag.SessionRejectReason, '5'],
+          ]);
+        };
+        if (!gapFill) {
+          // Reset mode: MsgSeqNum of this message is ignored.
+          if (newSeqNo > s.nextInSeq) {
+            s.nextInSeq = newSeqNo;
+            closeGapIfFilled();
+          } else if (newSeqNo < s.nextInSeq) {
+            rejectLowering();
+          }
+          break;
+        }
+        // Gap fill mode: this message has to be in sequence itself.
+        if (seqNum > s.nextInSeq) {
+          openGap(seqNum);
+          break;
+        }
+        if (seqNum < s.nextInSeq) {
+          if (!possDup) {
+            send(MsgType.Logout, [
+              [Tag.Text, `MsgSeqNum too low, expecting ${s.nextInSeq} but received ${seqNum}`],
+            ]);
+            disconnect('sequence-too-low', `Received MsgSeqNum ${seqNum}; expected ${s.nextInSeq}`);
+          }
+          break;
+        }
+        if (newSeqNo <= seqNum) {
+          s.nextInSeq = seqNum + 1;
+          rejectLowering();
+        } else {
+          s.nextInSeq = newSeqNo;
+        }
+        closeGapIfFilled();
+        break;
+      }
+
+      if (seqNum > s.nextInSeq) {
+        if (msgType === MsgType.Logout) {
+          handleLogout(message);
+          break;
+        }
+        // A ResendRequest is answered even when it arrives ahead of sequence.
+        if (msgType === MsgType.ResendRequest) answerResendRequest(message);
+        openGap(seqNum);
+        break;
+      }
+
+      if (seqNum < s.nextInSeq) {
+        if (possDup) {
+          actions.push({ type: 'warning', text: `Duplicate of message ${seqNum} ignored` });
+          break;
+        }
+        send(MsgType.Logout, [
+          [Tag.Text, `MsgSeqNum too low, expecting ${s.nextInSeq} but received ${seqNum}`],
+        ]);
+        disconnect('sequence-too-low', `Received MsgSeqNum ${seqNum}; expected ${s.nextInSeq}`);
+        break;
+      }
+
+      // In sequence.
+      s.nextInSeq = seqNum + 1;
+      closeGapIfFilled();
+
+      switch (msgType) {
+        case MsgType.Heartbeat:
+          break;
+        case MsgType.TestRequest: {
+          const id = message.get(Tag.TestReqID);
+          send(MsgType.Heartbeat, id === undefined ? [] : [[Tag.TestReqID, id]]);
+          break;
+        }
+        case MsgType.ResendRequest:
+          answerResendRequest(message);
+          break;
+        case MsgType.Reject: {
+          const action: Extract<SessionAction, { type: 'session-reject' }> = { type: 'session-reject' };
+          const refSeqNum = safeInt(message, Tag.RefSeqNum);
+          const refTagId = safeInt(message, Tag.RefTagID);
+          const refMsgType = message.get(Tag.RefMsgType);
+          const reason = message.get(Tag.SessionRejectReason);
+          const text = message.get(Tag.Text);
+          if (refSeqNum !== undefined) action.refSeqNum = refSeqNum;
+          if (refTagId !== undefined) action.refTagId = refTagId;
+          if (refMsgType !== undefined) action.refMsgType = refMsgType;
+          if (reason !== undefined) action.reason = reason;
+          if (text !== undefined) action.text = text;
+          actions.push(action);
+          break;
+        }
+        case MsgType.Logout:
+          handleLogout(message);
+          break;
+        case MsgType.Logon:
+          actions.push({ type: 'warning', text: 'A second Logon arrived on an active session and was ignored' });
+          break;
+        default:
+          actions.push({ type: 'deliver', message, possDup });
+      }
+      break;
+    }
+  }
+
+  return { state: s, actions };
+}
+
+/** The four ids that go into every standard header. */
+export interface SessionIds {
+  readonly senderCompId: string;
+  readonly targetCompId: string;
+  readonly senderSubId: string;
+  readonly targetSubId: string;
+}
+
+/**
+ * Builds the full field list of an outbound message: the standard header in
+ * the order of Spotware's request examples (35, 49, 56, 34, 52, 57, 50), then
+ * the body. Pass the result to `encodeMessage`.
+ */
+export function buildOutboundFields(ids: SessionIds, out: OutboundMessage, now: number): FixField[] {
+  const sendingTime = formatUtcTimestamp(now);
+  const fields: FixField[] = [
+    [Tag.MsgType, out.msgType],
+    [Tag.SenderCompID, ids.senderCompId],
+    [Tag.TargetCompID, ids.targetCompId],
+    [Tag.MsgSeqNum, String(out.seqNum)],
+    [Tag.SendingTime, sendingTime],
+    [Tag.TargetSubID, ids.targetSubId],
+    [Tag.SenderSubID, ids.senderSubId],
+  ];
+  if (out.possDup === true) {
+    fields.push([Tag.PossDupFlag, 'Y'], [Tag.OrigSendingTime, sendingTime]);
+  }
+  fields.push(...out.body);
+  return fields;
+}
