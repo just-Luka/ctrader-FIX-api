@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { inspect } from 'node:util';
 import {
   CTraderFixError,
+  FixBusinessRejectError,
   FixParseError,
+  FixSessionRejectError,
   FixTimeoutError,
   type CloseInfo,
   type ExecutionReport,
@@ -155,5 +157,76 @@ describe('a value that cannot be written as FIX', () => {
     expect(quoteError).toBeInstanceOf(CTraderFixError);
     await sleep(30);
     expect(server.received).toEqual([]);
+  });
+});
+
+describe('a Business Message Reject', () => {
+  /** Answers each order with the reject fields a test gives, then with an acceptance. */
+  const rejecting = (fields: (order: import('../src/index.js').FixMessage) => Array<[number, string]>) =>
+    scriptedServer((message, s) => {
+      if (message.msgType !== 'D') return;
+      s.send('j', [...fields(message), [380, '0'], [58, 'ORDER_NOT_FOUND:Order with clientOrderId=zzz not found.']]);
+      s.send('8', accepted(message));
+    });
+
+  it('that names another id is not pinned on the order whose sequence number it carries', async () => {
+    server = await rejecting(order => [[45, String(order.seqNum)], [372, 'F'], [379, 'cancel-id-of-another-connection']]);
+    trade = await tradeClientFor(server);
+    const seen = watch(trade);
+    const report = await trade.marketOrder(ORDER);
+    expect(report.execType).toBe('NEW');
+    expect(seen.errors).toHaveLength(1);
+    expect(seen.errors[0]).toBeInstanceOf(FixBusinessRejectError);
+    expect((seen.errors[0] as FixBusinessRejectError).refId).toBe('cancel-id-of-another-connection');
+  });
+
+  it('that names our id but another message type is not pinned on the order', async () => {
+    server = await rejecting(order => [[372, 'F'], [379, order.get(11)!]]);
+    trade = await tradeClientFor(server);
+    const seen = watch(trade);
+    expect((await trade.marketOrder(ORDER)).execType).toBe('NEW');
+    expect(seen.errors).toHaveLength(1);
+  });
+
+  it('without an id is matched by RefSeqNum, as long as RefMsgType agrees', async () => {
+    server = await rejecting(order => [[45, String(order.seqNum)], [372, 'D']]);
+    trade = await tradeClientFor(server);
+    const seen = watch(trade);
+    const error = await trade.marketOrder(ORDER).then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixBusinessRejectError);
+    expect((error as FixBusinessRejectError).refSeqNum).toBe(2);
+    expect(seen.errors).toEqual([]);
+    await trade.close();
+
+    await server.close();
+    server = await rejecting(order => [[45, String(order.seqNum)], [372, 'AN']]);
+    trade = await tradeClientFor(server);
+    const again = watch(trade);
+    expect((await trade.marketOrder(ORDER)).execType).toBe('NEW');
+    expect(again.errors).toHaveLength(1);
+  });
+
+  it('with our id and no message type rejects the order, as in the documented example', async () => {
+    server = await rejecting(order => [[379, order.get(11)!]]);
+    trade = await tradeClientFor(server);
+    const error = await trade.marketOrder({ ...ORDER, clOrdId: 'mine-1' }).then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixBusinessRejectError);
+    expect((error as FixBusinessRejectError).refId).toBe('mine-1');
+    expect((error as FixBusinessRejectError).text).toBe('ORDER_NOT_FOUND:Order with clientOrderId=zzz not found.');
+  });
+});
+
+describe('a session Reject', () => {
+  it('for another message type is not pinned on the request whose sequence number it carries', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType !== 'D') return;
+      s.send('3', [[45, String(message.seqNum)], [372, 'V'], [373, '5'], [58, 'Value is incorrect']]);
+      s.send('8', accepted(message));
+    });
+    trade = await tradeClientFor(server);
+    const seen = watch(trade);
+    expect((await trade.marketOrder(ORDER)).execType).toBe('NEW');
+    expect(seen.errors).toHaveLength(1);
+    expect(seen.errors[0]).toBeInstanceOf(FixSessionRejectError);
   });
 });

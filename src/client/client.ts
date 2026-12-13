@@ -124,6 +124,8 @@ export interface PendingRequest {
   /** The id a Business Message Reject would name in BusinessRejectRefID (379). */
   readonly refId: string;
   readonly seqNum: number;
+  /** MsgType (35) of the request. */
+  readonly msgType: string;
   /** Message name for error texts. */
   readonly label: string;
   /** True for requests that change something on the server: losing the answer leaves the outcome unknown. */
@@ -342,6 +344,7 @@ export abstract class FixClient {
         key: spec.key,
         refId: spec.refId,
         seqNum,
+        msgType: spec.msgType,
         label: spec.label,
         changesState: spec.changesState,
         data: spec.data,
@@ -462,25 +465,30 @@ export abstract class FixClient {
     if (refMsgType !== undefined) fields.refMsgType = refMsgType;
     if (reason !== undefined) fields.reason = reason;
     const error = new FixBusinessRejectError(fields);
-    const entry = this.findPending(refId, refSeqNum);
+    const entry = this.findPending(refId, refSeqNum, refMsgType);
     if (entry === undefined || !this.rejectPending(entry.key, error)) this.emitError(error);
   }
 
   private handleSessionReject(error: FixSessionRejectError): void {
-    const entry = this.findPending(undefined, error.refSeqNum);
+    const entry = this.findPending(undefined, error.refSeqNum, error.refMsgType);
     if (entry === undefined || !this.rejectPending(entry.key, error)) this.emitError(error);
   }
 
-  private findPending(refId: string | undefined, seqNum: number | undefined): PendingRequest | undefined {
-    if (refId !== undefined) {
-      for (const entry of this.pending.values()) {
-        if (entry.refId === refId) return entry;
-      }
-    }
-    if (seqNum !== undefined) {
-      for (const entry of this.pending.values()) {
-        if (entry.seqNum === seqNum) return entry;
-      }
+  /**
+   * The waiting request a reject is about. The id the reject names
+   * (BusinessRejectRefID) decides; the sequence number (RefSeqNum) is used
+   * only when no id is given. Either way RefMsgType, when present, has to be
+   * the type of the request: a reject about something else, a request of
+   * another connection for instance, must not settle an order.
+   */
+  private findPending(
+    refId: string | undefined,
+    seqNum: number | undefined,
+    refMsgType: string | undefined,
+  ): PendingRequest | undefined {
+    for (const entry of this.pending.values()) {
+      if (refMsgType !== undefined && refMsgType !== entry.msgType) continue;
+      if (refId !== undefined ? entry.refId === refId : seqNum !== undefined && entry.seqNum === seqNum) return entry;
     }
     return undefined;
   }
