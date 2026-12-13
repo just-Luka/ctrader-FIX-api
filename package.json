@@ -1,0 +1,62 @@
+{
+  "name": "ctrader-fix-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Typed TypeScript client for the cTrader FIX API, with its own small FIX 4.4 codec and session layer and a built-in simulator. Zero runtime dependencies.",
+  "license": "MIT",
+  "author": "just-Luka",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/just-Luka/ctrader-FIX-api.git"
+  },
+  "homepage": "https://github.com/just-Luka/ctrader-FIX-api#readme",
+  "bugs": {
+    "url": "https://github.com/just-Luka/ctrader-FIX-api/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./sim": {
+      "types": "./dist/sim/index.d.ts",
+      "default": "./dist/sim/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "docs"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "keywords": [
+    "ctrader",
+    "ctrader-fix-api",
+    "fix",
+    "fix-protocol",
+    "fix44",
+    "spotware",
+    "trading",
+    "forex",
+    "cfd",
+    "typescript",
+    "zero-dependency"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^7.0.0",
+    "vitest": "^5.1.0"
+  }
+}
