@@ -3,7 +3,7 @@ export type { GroupSpec } from './tags.js';
 export { FixMessage, groupFields } from './message.js';
 export type { FixField, GroupEntry } from './message.js';
 export { encodeMessage, computeChecksum, formatChecksum } from './encode.js';
-export { decodeMessage } from './decode.js';
+export { decodeMessage, peekHeader } from './decode.js';
 export type { DecodeOptions } from './decode.js';
 export { FrameSplitter } from './splitter.js';
 export type { SplitResult, FrameSplitterOptions } from './splitter.js';

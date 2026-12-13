@@ -69,6 +69,17 @@ export class FixChecksumError extends FixCodecError {
 /** The bytes are framed correctly but a field inside is malformed. */
 export class FixParseError extends FixCodecError {
   override name = 'FixParseError';
+  /**
+   * The SessionRejectReason (373) that describes the problem, set when a
+   * received message could not be read: `0` for a tag that is not a number,
+   * `6` for a data field that does not match its length field.
+   */
+  readonly sessionRejectReason?: string;
+
+  constructor(message: string, frameText?: string, sessionRejectReason?: string) {
+    super(message, frameText);
+    if (sessionRejectReason !== undefined) this.sessionRejectReason = sessionRejectReason;
+  }
 }
 
 /** A required field is missing or a value cannot be read as the requested type. */

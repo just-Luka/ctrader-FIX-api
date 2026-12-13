@@ -17,6 +17,7 @@ import {
   maskFields,
   maskFrame,
   parseUtcTimestamp,
+  peekHeader,
   scaledToDecimal,
   toDecimalString,
   type FixField,
@@ -27,7 +28,7 @@ import {
   FixFieldError,
   FixParseError,
 } from '../src/errors.js';
-import { wire } from './helpers.js';
+import { rawFrame, wire } from './helpers.js';
 
 const HEARTBEAT: FixField[] = [
   [35, '0'],
@@ -145,7 +146,6 @@ describe('decodeMessage', () => {
   it.each([
     ['a tag that is not a number', '8=FIX.4.4|9=5|3x=0|10=000|', /not a number/],
     ['a field without "="', '8=FIX.4.4|9=5|35|10=000|', /not a number|tag=value/],
-    ['an empty value', '8=FIX.4.4|9=4|35=|10=000|', /no value/],
     ['a missing final delimiter', '8=FIX.4.4|9=5|35=0|10=000', /not terminated/],
     ['BodyLength out of place', '8=FIX.4.4|35=0|9=5|10=000|', /BodyLength/],
     ['BeginString out of place', '9=5|8=FIX.4.4|35=0|10=000|', /BeginString/],
@@ -154,6 +154,49 @@ describe('decodeMessage', () => {
     const bytes = Buffer.from(text.replaceAll('|', '\x01'), 'latin1');
     expect(() => decodeMessage(bytes)).toThrow(FixParseError);
     expect(() => decodeMessage(bytes)).toThrow(pattern);
+  });
+});
+
+describe('messages a peer may send that the encoder would not write', () => {
+  it('reads a field with an empty value as an empty string', () => {
+    const message = decodeMessage(rawFrame(['35=8', '34=7', '11=abc', '58=', '37=1']));
+    expect(message.has(58)).toBe(true);
+    expect(message.get(58)).toBe('');
+    expect(message.get(37)).toBe('1');
+    expect(message.seqNum).toBe(7);
+    // Writing one is still refused.
+    expect(() => encodeMessage([[35, '8'], [58, '']])).toThrow(FixParseError);
+  });
+
+  it('says which session reject reason fits a field it cannot read', () => {
+    const cases: Array<[string[], string]> = [
+      [['35=8', '34=7', '5x=1'], '0'],
+      [['35=8', '34=7', '=1'], '0'],
+      [['35=8', '34=7', '93=3', '89=toolong'], '6'],
+    ];
+    for (const [parts, reason] of cases) {
+      let thrown: unknown;
+      try {
+        decodeMessage(rawFrame(parts));
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(FixParseError);
+      expect((thrown as FixParseError).sessionRejectReason).toBe(reason);
+    }
+  });
+
+  it('finds MsgType, MsgSeqNum and PossDupFlag in a message that does not decode', () => {
+    const broken = rawFrame(['35=8', '34=12', '49=CSERVER', '43=Y', '5x=1']);
+    expect(() => decodeMessage(broken)).toThrow(FixParseError);
+    expect(peekHeader(broken)).toEqual({ msgType: '8', seqNum: 12, possDup: true });
+    expect(peekHeader(rawFrame(['35=AP', '34=3', '=1']))).toEqual({ msgType: 'AP', seqNum: 3, possDup: false });
+    // Nothing usable: no sequence number, or one that is not a number.
+    expect(peekHeader(rawFrame(['35=8', '5x=1']))).toEqual({ msgType: '8', possDup: false });
+    expect(peekHeader(rawFrame(['35=8', '34=1a', '5x=1']))).toEqual({ msgType: '8', possDup: false });
+    expect(peekHeader(Buffer.from('noise'))).toEqual({ possDup: false });
+    // A "34=" inside a value is not the header field.
+    expect(peekHeader(rawFrame(['35=8', '58=x34=9', '34=4', '5x=1'])).seqNum).toBe(4);
   });
 });
 

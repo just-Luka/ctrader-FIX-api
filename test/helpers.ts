@@ -1,3 +1,16 @@
+import { computeChecksum, formatChecksum } from '../src/codec/index.js';
+
+/**
+ * Builds a frame with a correct BodyLength and CheckSum from raw `tag=value`
+ * texts, whatever they contain: an empty value, a tag that is not a number.
+ * The encoder refuses to write such fields, a peer may still send them.
+ */
+export function rawFrame(parts: readonly string[]): Buffer {
+  const body = parts.map(part => `${part}\x01`).join('');
+  const head = Buffer.from(`8=FIX.4.4\x019=${Buffer.byteLength(body, 'latin1')}\x01${body}`, 'latin1');
+  return Buffer.concat([head, Buffer.from(`10=${formatChecksum(computeChecksum(head))}\x01`, 'latin1')]);
+}
+
 /** Turns documentation notation ("|" for SOH) into wire bytes. */
 export function wire(text: string): Buffer {
   const terminated = text.endsWith('|') ? text : `${text}|`;

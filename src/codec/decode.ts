@@ -7,6 +7,10 @@ import { DATA_FIELD_OF_LENGTH, SOH, Tag } from './tags.js';
 const EQUALS = 0x3d;
 const ZERO = 0x30;
 const NINE = 0x39;
+/** SessionRejectReason (373): invalid tag number. */
+const REASON_INVALID_TAG = '0';
+/** SessionRejectReason (373): incorrect data format for value. */
+const REASON_BAD_FORMAT = '6';
 
 export interface DecodeOptions {
   /**
@@ -43,15 +47,15 @@ function scan(frame: Uint8Array): Scan {
       const byte = frame[cursor]!;
       if (byte === EQUALS) break;
       if (byte < ZERO || byte > NINE) {
-        throw new FixParseError(`Tag at byte ${position} is not a number`, maskFrame(frame));
+        throw new FixParseError(`Tag at byte ${position} is not a number`, maskFrame(frame), REASON_INVALID_TAG);
       }
       tag = tag * 10 + (byte - ZERO);
       if (tag > 99999999) {
-        throw new FixParseError(`Tag at byte ${position} is too long`, maskFrame(frame));
+        throw new FixParseError(`Tag at byte ${position} is too long`, maskFrame(frame), REASON_INVALID_TAG);
       }
     }
     if (cursor === position || cursor >= frame.length) {
-      throw new FixParseError(`Field at byte ${position} has no tag=value form`, maskFrame(frame));
+      throw new FixParseError(`Field at byte ${position} has no tag=value form`, maskFrame(frame), REASON_INVALID_TAG);
     }
     const valueStart = cursor + 1;
     let valueEnd: number;
@@ -59,7 +63,11 @@ function scan(frame: Uint8Array): Scan {
       // A data field: its length was announced by the field before it.
       valueEnd = valueStart + dataLength;
       if (valueEnd >= frame.length || frame[valueEnd] !== SOH) {
-        throw new FixParseError(`Data tag ${tag} does not end where its length field says`, maskFrame(frame));
+        throw new FixParseError(
+          `Data tag ${tag} does not end where its length field says`,
+          maskFrame(frame),
+          REASON_BAD_FORMAT,
+        );
       }
     } else {
       valueEnd = frame.indexOf(SOH, valueStart);
@@ -67,9 +75,8 @@ function scan(frame: Uint8Array): Scan {
         throw new FixParseError(`Tag ${tag} is not terminated by the field delimiter`, maskFrame(frame));
       }
     }
-    if (valueEnd === valueStart) {
-      throw new FixParseError(`Tag ${tag} has no value`, maskFrame(frame));
-    }
+    // An empty value is not valid FIX, but a peer that sends one has still
+    // sent a message with a sequence number: it is read as an empty string.
     const value = text.toString('latin1', valueStart, valueEnd);
     fields.push([tag, value]);
 
@@ -96,8 +103,32 @@ function isAllDigits(value: string): boolean {
 }
 
 /**
+ * Reads MsgType (35), MsgSeqNum (34) and PossDupFlag (43) straight from the
+ * bytes of a frame, without decoding it. This is for a frame whose BodyLength
+ * and CheckSum are right but which `decodeMessage` refuses: the session still
+ * has to know which sequence number the message used up.
+ */
+export function peekHeader(frame: Uint8Array): { msgType?: string; seqNum?: number; possDup: boolean } {
+  const bytes = Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength);
+  const valueOf = (tag: string): string | undefined => {
+    const at = bytes.indexOf(`\x01${tag}=`, 0, 'latin1');
+    if (at === -1) return undefined;
+    const start = at + tag.length + 2;
+    const end = bytes.indexOf(SOH, start);
+    return end === -1 ? undefined : bytes.toString('latin1', start, end);
+  };
+  const header: { msgType?: string; seqNum?: number; possDup: boolean } = { possDup: valueOf('43') === 'Y' };
+  const msgType = valueOf('35');
+  const seqNum = valueOf('34');
+  if (msgType !== undefined && msgType !== '') header.msgType = msgType;
+  if (seqNum !== undefined && isAllDigits(seqNum) && seqNum.length <= 9) header.seqNum = Number(seqNum);
+  return header;
+}
+
+/**
  * Decodes one whole FIX message. The bytes are scanned field by field; values
- * are read as ISO 8859-1 and kept as strings.
+ * are read as ISO 8859-1 and kept as strings. A field with an empty value
+ * (`58=`) is read as an empty string.
  *
  * Throws `FixParseError` for a malformed field, `FixBodyLengthError` or
  * `FixChecksumError` when verification fails.
