@@ -160,6 +160,12 @@ export interface SimLogEntry {
   message: FixMessage;
 }
 
+/** The message as it goes into the log: a Logon without its password. */
+function withoutPassword(message: FixMessage): FixMessage {
+  if (!message.has(554)) return message;
+  return new FixMessage(message.fields.map(([tag, value]): FixField => (tag === 554 ? [tag, '***'] : [tag, value])));
+}
+
 export class FixSimulator {
   /** Address the simulator listens on. */
   readonly host: string;
@@ -169,10 +175,12 @@ export class FixSimulator {
   readonly log: SimLogEntry[] = [];
 
   private readonly market: Market;
-  private readonly accounts = new Map<string, AccountState>();
-  private readonly sessions = new Set<Session>();
+  // Accounts, sessions and options hold passwords. They are kept in `#`
+  // fields so that printing or serialising the simulator never shows one.
+  readonly #accounts = new Map<string, AccountState>();
+  readonly #sessions = new Set<Session>();
+  readonly #options: SimulatorOptions;
   private readonly servers: net.Server[] = [];
-  private readonly options: SimulatorOptions;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private ports: Record<Kind, number> = { QUOTE: 0, TRADE: 0 };
   private orderCounter = 1000;
@@ -188,11 +196,11 @@ export class FixSimulator {
   private sessionRejections: Array<{ msgType: string; text: string }> = [];
 
   private constructor(options: SimulatorOptions) {
-    this.options = options;
+    this.#options = options;
     this.host = options.host ?? '127.0.0.1';
     this.market = new Market(options.symbols ?? DEFAULT_SYMBOLS, options.seed ?? 1);
     for (const account of options.accounts ?? [DEFAULT_SIM_ACCOUNT]) {
-      this.accounts.set(account.senderCompId.toLowerCase(), {
+      this.#accounts.set(account.senderCompId.toLowerCase(), {
         account,
         orders: new Map(),
         byClOrdId: new Map(),
@@ -204,7 +212,7 @@ export class FixSimulator {
       silent: false,
       delayMs: 0,
       dropConnections: () => {
-        for (const session of [...self.sessions]) session.socket.destroy();
+        for (const session of [...self.#sessions]) session.socket.destroy();
       },
       dropOnNext: msgType => void self.dropOn.push(msgType),
       ignoreNext: msgType => void self.ignoreOn.push(msgType),
@@ -240,7 +248,7 @@ export class FixSimulator {
   /** Number of connections that are logged on. */
   get sessionCount(): number {
     let count = 0;
-    for (const session of this.sessions) if (session.loggedOn) count += 1;
+    for (const session of this.#sessions) if (session.loggedOn) count += 1;
     return count;
   }
 
@@ -272,7 +280,7 @@ export class FixSimulator {
    * server would after missing messages.
    */
   requestResend(beginSeqNo: number): void {
-    for (const session of this.sessions) {
+    for (const session of this.#sessions) {
       if (session.loggedOn && session.kind === 'TRADE') {
         this.send(session, '2', [
           [7, String(beginSeqNo)],
@@ -286,7 +294,7 @@ export class FixSimulator {
   async stop(): Promise<void> {
     if (this.tickTimer !== null) clearInterval(this.tickTimer);
     this.tickTimer = null;
-    for (const session of [...this.sessions]) session.socket.destroy();
+    for (const session of [...this.#sessions]) session.socket.destroy();
     await Promise.all(
       this.servers.map(
         server =>
@@ -302,8 +310,8 @@ export class FixSimulator {
 
   private listen(kind: Kind, port: number): Promise<void> {
     const onSocket = (socket: net.Socket): void => this.accept(kind, socket);
-    const server = this.options.tls
-      ? tls.createServer({ key: this.options.tls.key, cert: this.options.tls.cert }, onSocket)
+    const server = this.#options.tls
+      ? tls.createServer({ key: this.#options.tls.key, cert: this.#options.tls.cert }, onSocket)
       : net.createServer(onSocket);
     this.servers.push(server);
     return new Promise<void>((resolve, reject) => {
@@ -335,14 +343,14 @@ export class FixSimulator {
       writeAt: 0,
       resendRequested: false,
     };
-    this.sessions.add(session);
+    this.#sessions.add(session);
     socket.setNoDelay(true);
     socket.on('error', () => {
       // A reset by the peer is an ordinary way for a test connection to end.
     });
     socket.on('close', () => {
       if (session.heartbeatTimer !== null) clearInterval(session.heartbeatTimer);
-      this.sessions.delete(session);
+      this.#sessions.delete(session);
     });
     socket.on('data', (chunk: Buffer) => {
       for (const result of session.splitter.push(chunk)) {
@@ -359,17 +367,23 @@ export class FixSimulator {
           if (!session.loggedOn) socket.destroy();
           continue;
         }
-        this.log.push({ direction: 'in', kind, message });
+        this.log.push({ direction: 'in', kind, message: withoutPassword(message) });
         try {
           this.onMessage(session, message);
         } catch (error) {
           // A message the handlers cannot make sense of: refuse it, keep serving.
-          this.send(session, '3', [
-            [45, message.get(34) ?? '0'],
-            [58, error instanceof Error ? error.message : 'Invalid message'],
-            [372, message.msgType || '0'],
-            [373, '5'],
-          ]);
+          try {
+            this.send(session, '3', [
+              [45, message.get(34) ?? '0'],
+              [58, error instanceof Error ? error.message : 'Invalid message'],
+              [372, message.msgType || '0'],
+              [373, '5'],
+            ]);
+          } catch {
+            // Not even the refusal can be written. Whatever a peer sends must
+            // not bring the simulator down: drop the connection instead.
+            socket.destroy();
+          }
         }
       }
     });
@@ -567,7 +581,13 @@ export class FixSimulator {
   private onLogon(session: Session, message: FixMessage, seqNum: number): void {
     session.clientCompId = message.get(49) ?? '';
     session.clientSubId = message.get(50) ?? '';
-    const account = this.accounts.get(session.clientCompId.toLowerCase());
+    if (session.clientCompId === '') {
+      // Nobody to address an answer to. The real server is documented not to
+      // answer invalid FIX at all.
+      session.socket.destroy();
+      return;
+    }
+    const account = this.#accounts.get(session.clientCompId.toLowerCase());
     const expectedUser =
       account?.account.username ??
       account?.account.senderCompId.slice(account.account.senderCompId.lastIndexOf('.') + 1);
@@ -761,13 +781,13 @@ export class FixSimulator {
 
   private afterPriceChange(symbolIds: number[]): void {
     if (symbolIds.length === 0) return;
-    for (const session of this.sessions) {
+    for (const session of this.#sessions) {
       if (!session.loggedOn) continue;
       for (const subscription of session.subscriptions.values()) {
         if (symbolIds.includes(subscription.symbolId)) this.publish(session, subscription, false);
       }
     }
-    for (const account of this.accounts.values()) {
+    for (const account of this.#accounts.values()) {
       for (const order of [...account.orders.values()]) {
         if (order.status !== '0') continue;
         if (order.expireAt !== undefined && order.expireAt <= Date.now()) {
@@ -1079,7 +1099,7 @@ export class FixSimulator {
 
   /** Sends an Execution Report to every trade connection of the account. */
   private report(account: AccountState, order: Order, execType: string, extra: ReportExtra = {}): void {
-    for (const session of this.sessions) {
+    for (const session of this.#sessions) {
       if (session.loggedOn && session.kind === 'TRADE' && session.account === account) {
         this.sendReport(session, order, execType, extra);
       }

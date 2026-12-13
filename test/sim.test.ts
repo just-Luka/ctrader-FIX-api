@@ -1,4 +1,5 @@
 import * as net from 'node:net';
+import { inspect } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CTraderFixError,
@@ -10,7 +11,7 @@ import {
   type FixMessage,
 } from '../src/index.js';
 import { DEFAULT_SIM_ACCOUNT, DEFAULT_SYMBOLS, FixSimulator, seededRandom } from '../src/sim/index.js';
-import { waitFor } from './helpers.js';
+import { rawFrame, waitFor } from './helpers.js';
 
 /**
  * A bare socket that speaks through the codec only, so that the simulator is
@@ -235,6 +236,52 @@ describe('simulator on a bare socket', () => {
     noise.writeRaw('8=FIX.4.4\x019=5\x0135=A\x0110=000\x01');
     await waitFor(() => noise.closed, 2000, 'the connection to close');
     expect(noise.messages).toEqual([]);
+  });
+
+  it('closes without a word, and keeps running, when a Logon names no sender', async () => {
+    sim = await FixSimulator.start();
+    const header = ['35=A', '56=CSERVER', '34=1', `52=${formatUtcTimestamp(Date.now())}`, '57=TRADE', '50=TRADE'];
+    const body = ['98=0', '108=30', '141=Y', '553=1001', `554=${DEFAULT_SIM_ACCOUNT.password}`];
+    for (const sender of [[], ['49=']]) {
+      const nameless = await peer('TRADE');
+      nameless.writeRaw(rawFrame([...header, ...sender, ...body]));
+      await waitFor(() => nameless.closed, 2000, 'the simulator to close the connection');
+      expect(nameless.messages).toEqual([]);
+    }
+    // The process is still there and still serves.
+    const next = await peer('TRADE');
+    next.logon();
+    expect((await next.next(1))[0]!.msgType).toBe('A');
+  });
+
+  it('keeps the logon password out of its log and out of what printing it shows', async () => {
+    const password = 'S3cr3t-PW-xyz';
+    sim = await FixSimulator.start({ accounts: [{ senderCompId: 'demo.sim.1001', password }] });
+    const trade = await peer('TRADE');
+    trade.logon({ 554: password });
+    await trade.next(1);
+    const wrong = await peer('TRADE');
+    wrong.logon({ 554: `${password}-wrong` });
+    await wrong.next(1);
+
+    const logons = sim.log.filter(entry => entry.direction === 'in' && entry.message.msgType === 'A');
+    expect(logons).toHaveLength(2);
+    expect(logons.map(entry => entry.message.get(554))).toEqual(['***', '***']);
+    for (const text of [
+      inspect(sim, { depth: 12 }),
+      inspect(sim, { depth: 12, showHidden: true }),
+      inspect(sim.log, { depth: 12 }),
+      inspect(sim.log[0]!.message, { customInspect: false, depth: 12 }),
+      inspect(sim.log[0]!.message.fields),
+      JSON.stringify(sim.log),
+      JSON.stringify(sim),
+      String(sim.log[0]!.message),
+    ]) {
+      expect(text).not.toContain(password);
+    }
+    // Everything else about the Logon is logged as it was.
+    expect(logons[0]!.message.get(553)).toBe('1001');
+    expect(logons[0]!.message.get(49)).toBe('demo.sim.1001');
   });
 
   it('keeps the connection and says nothing when a damaged frame arrives after logon', async () => {
