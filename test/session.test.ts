@@ -91,6 +91,7 @@ describe('session state machine: every state against every input', () => {
     ['disconnected', 'logout', { type: 'logout', now: T0 }, 'disconnected', []],
     ['disconnected', 'disconnected', { type: 'disconnected', now: T0 }, 'disconnected', []],
     ['disconnected', 'garbled frame', { type: 'garbled', now: T0 }, 'disconnected', []],
+    ['disconnected', 'unreadable message', { type: 'undecodable', now: T0, seqNum: 2, msgType: '8' }, 'disconnected', []],
     ['disconnected', 'Heartbeat', { type: 'message', now: T0, message: inbound('0', 1) }, 'disconnected', ['warning']],
 
     ['logon-sent', 'send', { type: 'send', now: T0, msgType: 'D', body: ORDER }, 'logon-sent', ['send-refused']],
@@ -98,6 +99,7 @@ describe('session state machine: every state against every input', () => {
     ['logon-sent', 'logout', { type: 'logout', now: T0 }, 'disconnected', ['disconnect logged-out']],
     ['logon-sent', 'disconnected', { type: 'disconnected', now: T0 }, 'disconnected', []],
     ['logon-sent', 'garbled frame', { type: 'garbled', now: T0 }, 'logon-sent', ['warning']],
+    ['logon-sent', 'unreadable message', { type: 'undecodable', now: T0, seqNum: 2, msgType: '8' }, 'logon-sent', ['warning']],
     ['logon-sent', 'Logon', { type: 'message', now: T0, message: inbound('A', 1, [[108, '30'], [141, 'Y']]) }, 'active', ['logged-on']],
     ['logon-sent', 'Logout', { type: 'message', now: T0, message: inbound('5', 1, [[58, 'no']]) }, 'disconnected', ['disconnect logon-rejected']],
     ['logon-sent', 'Heartbeat', { type: 'message', now: T0, message: inbound('0', 1) }, 'disconnected', ['disconnect unexpected-message']],
@@ -109,6 +111,7 @@ describe('session state machine: every state against every input', () => {
     ['active', 'logout', { type: 'logout', now: T0 }, 'logout-sent', ['send 5']],
     ['active', 'disconnected', { type: 'disconnected', now: T0 }, 'disconnected', []],
     ['active', 'garbled frame', { type: 'garbled', now: T0 }, 'active', ['warning']],
+    ['active', 'unreadable message', { type: 'undecodable', now: T0, seqNum: 2, msgType: '8' }, 'active', ['send 3']],
     ['active', 'Heartbeat', { type: 'message', now: T0, message: inbound('0', 2) }, 'active', []],
     ['active', 'Test Request', { type: 'message', now: T0, message: inbound('1', 2, [[112, 'ping']]) }, 'active', ['send 0']],
     ['active', 'Resend Request', { type: 'message', now: T0, message: inbound('2', 2, [[7, '1'], [16, '0']]) }, 'active', ['send 4', 'outbound-gap-fill']],
@@ -123,6 +126,7 @@ describe('session state machine: every state against every input', () => {
     ['logout-sent', 'logout', { type: 'logout', now: T0 }, 'logout-sent', []],
     ['logout-sent', 'disconnected', { type: 'disconnected', now: T0 }, 'disconnected', []],
     ['logout-sent', 'garbled frame', { type: 'garbled', now: T0 }, 'logout-sent', ['warning']],
+    ['logout-sent', 'unreadable message', { type: 'undecodable', now: T0, seqNum: 2, msgType: '8' }, 'logout-sent', ['send 3']],
     ['logout-sent', 'Heartbeat', { type: 'message', now: T0, message: inbound('0', 2) }, 'logout-sent', []],
     ['logout-sent', 'Test Request', { type: 'message', now: T0, message: inbound('1', 2, [[112, 'ping']]) }, 'logout-sent', ['send 0']],
     ['logout-sent', 'Logout', { type: 'message', now: T0, message: inbound('5', 2) }, 'disconnected', ['disconnect logged-out']],
@@ -289,6 +293,70 @@ describe('a gap in what we receive', () => {
   it('still completes a Logout that arrives ahead of sequence', () => {
     const { actions } = step(CONFIG, stateIn('active'), { type: 'message', now: T0, message: inbound('5', 9, [[58, 'bye']]) });
     expect(summary(actions)).toEqual(['send 5', 'disconnect server-logout']);
+  });
+});
+
+describe('a message that is framed correctly but cannot be decoded', () => {
+  const broken = (seqNum: number | undefined): SessionInput => ({
+    type: 'undecodable',
+    now: T0,
+    ...(seqNum === undefined ? {} : { seqNum }),
+    msgType: '8',
+    reason: '0',
+    text: 'Tag at byte 70 is not a number',
+  });
+
+  it('in sequence is refused with a Reject and its number is counted', () => {
+    const { state, actions } = step(CONFIG, stateIn('active'), broken(2));
+    expect(sent(actions)).toEqual([
+      { msgType: '3', seqNum: 2, body: [[45, '2'], [58, 'Tag at byte 70 is not a number'], [372, '8'], [373, '0']] },
+    ]);
+    expect(state.nextInSeq).toBe(3);
+    // The message after it is in sequence: no gap.
+    const after = step(CONFIG, state, { type: 'message', now: T0, message: inbound('8', 3) });
+    expect(summary(after.actions)).toEqual(['deliver']);
+  });
+
+  it('leaves out what it does not know', () => {
+    const { actions } = step(CONFIG, stateIn('active'), { type: 'undecodable', now: T0, seqNum: 2 });
+    expect(sent(actions)[0]!.body).toEqual([[45, '2'], [58, 'The message could not be read']]);
+  });
+
+  it('ahead of sequence opens a gap like any other message', () => {
+    const { state, actions } = step(CONFIG, stateIn('active'), broken(4));
+    expect(sent(actions)).toEqual([{ msgType: '2', seqNum: 2, body: [[7, '2'], [16, '0']] }]);
+    expect(state.nextInSeq).toBe(2);
+  });
+
+  it('closes a gap when it was the last message missing', () => {
+    const gapped = step(CONFIG, stateIn('active'), { type: 'message', now: T0, message: inbound('8', 3) });
+    const { state, actions } = run(CONFIG, gapped.state, [broken(2), { type: 'message', now: T0, message: inbound('8', 3, [[43, 'Y']]) }]);
+    expect(summary(actions)).toEqual(['send 3', 'deliver']);
+    expect(state.gap).toBeNull();
+  });
+
+  it('below the expected number is ignored', () => {
+    const { state, actions } = step(CONFIG, stateIn('active'), broken(1));
+    expect(summary(actions)).toEqual(['warning']);
+    expect(state.nextInSeq).toBe(2);
+    expect(state.status).toBe('active');
+  });
+
+  it('without a readable sequence number is treated like a garbled frame', () => {
+    const { state, actions } = step(CONFIG, stateIn('active'), broken(undefined));
+    expect(summary(actions)).toEqual(['warning']);
+    expect(state.nextInSeq).toBe(2);
+  });
+
+  it('is not answered before the session is logged on', () => {
+    expect(summary(step(CONFIG, stateIn('logon-sent'), broken(1)).actions)).toEqual(['warning']);
+    expect(step(CONFIG, stateIn('disconnected'), broken(1)).actions).toEqual([]);
+  });
+
+  it('counts as proof of life', () => {
+    const waiting = run(CONFIG, stateIn('active'), [{ type: 'tick', now: T0 + 36000 }]).state;
+    expect(waiting.testRequest).not.toBeNull();
+    expect(step(CONFIG, waiting, { ...broken(2), now: T0 + 37000 }).state.testRequest).toBeNull();
   });
 });
 

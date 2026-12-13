@@ -97,6 +97,12 @@ export type SessionInput =
   | { type: 'message'; now: number; message: FixMessage }
   /** A frame arrived that failed its length or checksum check. */
   | { type: 'garbled'; now: number }
+  /**
+   * A frame arrived whose length and checksum are right but which cannot be
+   * decoded. `seqNum` and `msgType` are what could be read from it all the
+   * same; `reason` is the SessionRejectReason (373) that fits.
+   */
+  | { type: 'undecodable'; now: number; seqNum?: number; msgType?: string; reason?: string; text?: string }
   /** The application wants to send a message. */
   | { type: 'send'; now: number; msgType: string; body: readonly FixField[] }
   /** Time has passed. Feed this regularly. */
@@ -318,6 +324,39 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
         s.lastReceivedAt = now;
         actions.push({ type: 'warning', text: 'A garbled frame was ignored' });
       }
+      break;
+    }
+
+    case 'undecodable': {
+      if (s.status === 'disconnected') break;
+      s.lastReceivedAt = now;
+      s.testRequest = null;
+      const seqNum = input.seqNum;
+      if (seqNum === undefined || s.status === 'logon-sent') {
+        // Nothing says which number it used up: all that can be done is what
+        // is done for a garbled frame.
+        actions.push({ type: 'warning', text: 'A message that could not be read was ignored' });
+        break;
+      }
+      if (seqNum > s.nextInSeq) {
+        openGap(seqNum);
+        break;
+      }
+      if (seqNum < s.nextInSeq) {
+        actions.push({ type: 'warning', text: `An unreadable message with the old number ${seqNum} was ignored` });
+        break;
+      }
+      // "Refused messages must be recorded and an increment must be applied
+      // to the incoming sequence number." (Rules of Engagement, Reject)
+      s.nextInSeq = seqNum + 1;
+      closeGapIfFilled();
+      const body: FixField[] = [
+        [Tag.RefSeqNum, String(seqNum)],
+        [Tag.Text, input.text ?? 'The message could not be read'],
+      ];
+      if (input.msgType !== undefined) body.push([Tag.RefMsgType, input.msgType]);
+      if (input.reason !== undefined) body.push([Tag.SessionRejectReason, input.reason]);
+      send(MsgType.Reject, body);
       break;
     }
 

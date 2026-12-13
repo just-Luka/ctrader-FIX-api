@@ -1,5 +1,5 @@
 import type * as tls from 'node:tls';
-import { decodeMessage } from '../codec/decode.js';
+import { decodeMessage, peekHeader } from '../codec/decode.js';
 import { encodeMessage } from '../codec/encode.js';
 import { maskFrame } from '../codec/mask.js';
 import type { FixField, FixMessage } from '../codec/message.js';
@@ -8,6 +8,7 @@ import {
   CTraderFixError,
   FixConnectionError,
   FixLogonError,
+  FixParseError,
   FixSessionRejectError,
   FixTimeoutError,
 } from '../errors.js';
@@ -225,8 +226,22 @@ export class FixConnection {
       try {
         message = decodeMessage(result.frame);
       } catch (error) {
+        // Length and checksum were right, so this is a message, and it used
+        // up a sequence number: refuse it with a Reject and count it.
+        this.debug(`< ${maskFrame(result.frame, Number.MAX_SAFE_INTEGER)}`);
         this.debug(`! ${(error as Error).name}: ${(error as Error).message}`);
-        this.feed({ type: 'garbled', now });
+        const header = peekHeader(result.frame);
+        const input: Extract<SessionInput, { type: 'undecodable' }> = {
+          type: 'undecodable',
+          now,
+          text: (error as Error).message,
+        };
+        if (header.seqNum !== undefined) input.seqNum = header.seqNum;
+        if (header.msgType !== undefined) input.msgType = header.msgType;
+        if (error instanceof FixParseError && error.sessionRejectReason !== undefined) {
+          input.reason = error.sessionRejectReason;
+        }
+        this.feed(input);
         this.report(error as Error);
         continue;
       }
