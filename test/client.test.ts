@@ -73,8 +73,8 @@ describe('logon and logout', () => {
     expect(logon.get(108)).toBe('30');
     expect(logon.get(141)).toBe('Y');
     expect(logon.get(553)).toBe('1001');
-    // Header in the order of the documented request examples.
-    expect(logon.fields.slice(2, 9).map(field => field[0])).toEqual([35, 49, 56, 34, 52, 57, 50]);
+    // Header in the order of the documented Standard Header table.
+    expect(logon.fields.slice(0, 9).map(field => field[0])).toEqual([8, 9, 35, 49, 56, 57, 50, 34, 52]);
 
     await quotes.close();
     expect(quotes.isOpen).toBe(false);

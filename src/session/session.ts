@@ -727,8 +727,12 @@ export interface SessionIds {
 
 /**
  * Builds the full field list of an outbound message: the standard header in
- * the order of Spotware's request examples (35, 49, 56, 34, 52, 57, 50), then
- * the body. Pass the result to `encodeMessage`.
+ * the order of the Standard Header table of the Rules of Engagement (35, 49,
+ * 56, 57, 50, 34, 52), then the body. Pass the result to `encodeMessage`.
+ *
+ * The documentation's own examples do not keep to one order (they show at
+ * least five), so the server evidently does not insist on one. The table
+ * order is also the one its C# walkthrough writes.
  */
 export function buildOutboundFields(ids: SessionIds, out: OutboundMessage, now: number): FixField[] {
   const sendingTime = formatUtcTimestamp(now);
@@ -736,10 +740,10 @@ export function buildOutboundFields(ids: SessionIds, out: OutboundMessage, now: 
     [Tag.MsgType, out.msgType],
     [Tag.SenderCompID, ids.senderCompId],
     [Tag.TargetCompID, ids.targetCompId],
-    [Tag.MsgSeqNum, String(out.seqNum)],
-    [Tag.SendingTime, sendingTime],
     [Tag.TargetSubID, ids.targetSubId],
     [Tag.SenderSubID, ids.senderSubId],
+    [Tag.MsgSeqNum, String(out.seqNum)],
+    [Tag.SendingTime, sendingTime],
   ];
   if (out.possDup === true) {
     fields.push([Tag.PossDupFlag, 'Y'], [Tag.OrigSendingTime, sendingTime]);

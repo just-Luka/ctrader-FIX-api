@@ -710,16 +710,16 @@ describe('buildOutboundFields', () => {
   const ids = { senderCompId: 'demo.sim.1001', targetCompId: 'CSERVER', senderSubId: 'TRADE', targetSubId: 'TRADE' };
   const now = Date.UTC(2026, 0, 1, 10, 0, 0, 5);
 
-  it('puts the header in the order of the documented request examples', () => {
+  it('puts the header in the order of the Standard Header table of the Rules of Engagement', () => {
     const fields = buildOutboundFields(ids, { msgType: 'D', seqNum: 7, body: ORDER }, now);
     expect(fields).toEqual([
       [35, 'D'],
       [49, 'demo.sim.1001'],
       [56, 'CSERVER'],
-      [34, '7'],
-      [52, '20260101-10:00:00.005'],
       [57, 'TRADE'],
       [50, 'TRADE'],
+      [34, '7'],
+      [52, '20260101-10:00:00.005'],
       [11, 'abc'],
       [55, '1'],
     ]);
