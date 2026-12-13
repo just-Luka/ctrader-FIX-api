@@ -28,6 +28,7 @@
 import {
   FixBusinessRejectError,
   FixOutcomeUnknownError,
+  FixTimeoutError,
   QuoteClient,
   TradeClient,
   environmentOf,
@@ -91,76 +92,94 @@ if (args.includes('--trade')) {
 // --- price connection ----------------------------------------------------------
 
 const quotes = await QuoteClient.connect(connectionOptions('CTRADER_FIX_QUOTE_PORT'));
-console.log(`Price connection: logged on (${quotes.environment})`);
+// Whatever goes wrong from here on, the connection is logged out and closed.
+try {
+  console.log(`Price connection: logged on (${quotes.environment})`);
 
-const symbols = await quotes.symbols();
-console.log(`${symbols.length} symbols; the first few: ${symbols.slice(0, 8).map(s => `${s.id}=${s.name ?? '?'}`).join(', ')}`);
+  const symbols = await quotes.symbols();
+  console.log(`${symbols.length} symbols; the first few: ${symbols.slice(0, 8).map(s => `${s.id}=${s.name ?? '?'}`).join(', ')}`);
 
-let seen = 0;
-const enough = new Promise(resolve => {
-  const timer = setTimeout(resolve, 10_000);
-  quotes
-    .subscribeSpots(symbolId, spot => {
-      console.log(`symbol ${spot.symbolId}  bid ${spot.bid ?? '-'}  ask ${spot.ask ?? '-'}`);
-      if (++seen >= 5) {
+  let seen = 0;
+  await new Promise(resolve => {
+    const timer = setTimeout(resolve, 10_000);
+    quotes
+      .subscribeSpots(symbolId, spot => {
+        console.log(`symbol ${spot.symbolId}  bid ${spot.bid ?? '-'}  ask ${spot.ask ?? '-'}`);
+        if (++seen >= 5) {
+          clearTimeout(timer);
+          resolve();
+        }
+      })
+      .catch(error => {
+        console.log(`No prices for symbol ${symbolId}: ${error.message}`);
         clearTimeout(timer);
         resolve();
-      }
-    })
-    .catch(error => {
-      console.log(`No prices for symbol ${symbolId}: ${error.message}`);
-      clearTimeout(timer);
-      resolve();
-    });
-});
-await enough;
-await quotes.close();
-console.log('Price connection: logged out');
+      });
+  });
+} finally {
+  await quotes.close();
+  console.log('Price connection: closed');
+}
 
 // --- trade connection ----------------------------------------------------------
 
 const trade = await TradeClient.connect(connectionOptions('CTRADER_FIX_TRADE_PORT'));
-console.log(`Trade connection: logged on (${trade.environment})`);
-trade.onExecution(report => {
-  console.log(
-    `execution report: ${report.execType} status ${report.ordStatus}  ClOrdID ${report.clOrdId ?? '-'}` +
-      `  order ${report.orderId}  filled ${report.cumQty ?? '-'} of ${report.orderQty ?? '-'}` +
-      (report.avgPx ? `  at ${report.avgPx}` : '') +
-      (report.text ? `  (${report.text})` : ''),
-  );
-});
-
-const positions = await trade.positions();
-console.log(`${positions.length} open position(s)`);
-for (const position of positions) {
-  console.log(`  ${position.positionId}: ${position.side ?? '-'} ${position.quantity} of symbol ${position.symbolId} at ${position.avgPrice ?? '-'}`);
-}
-
+// The same here: an error below must not leave the trade connection open.
 try {
-  const pending = await trade.massStatus();
-  console.log(`${pending.length} order(s) on the server`);
-} catch (error) {
-  // The documentation says the server answers with a reject when it finds none.
-  if (!(error instanceof FixBusinessRejectError)) throw error;
-  console.log(`Order mass status: ${error.text ?? 'rejected without text'}`);
-}
+  console.log(`Trade connection: logged on (${trade.environment})`);
+  trade.onError(error => console.log(`reported by the client: ${error.name}: ${error.message}`));
+  trade.onExecution(report => {
+    console.log(
+      `execution report: ${report.execType} status ${report.ordStatus}  ClOrdID ${report.clOrdId ?? '-'}` +
+        `  order ${report.orderId ?? '-'}  filled ${report.cumQty ?? '-'} of ${report.orderQty ?? '-'}` +
+        (report.avgPx ? `  at ${report.avgPx}` : '') +
+        (report.text ? `  (${report.text})` : ''),
+    );
+  });
 
-if (order) {
-  console.log(`Sending a market order on the demo account: ${order.side} ${order.quantity} of symbol ${order.symbolId}`);
   try {
-    const accepted = await trade.marketOrder(order);
-    console.log(`Answered with ${accepted.execType}; position ${accepted.positionId ?? '-'}`);
-    // Give the fill a moment to arrive before logging out.
-    await new Promise(resolve => setTimeout(resolve, 3000));
+    const positions = await trade.positions();
+    console.log(`${positions.length} open position(s)`);
+    for (const position of positions) {
+      console.log(`  ${position.positionId}: ${position.side ?? '-'} ${position.quantity} of symbol ${position.symbolId} at ${position.avgPrice ?? '-'}`);
+    }
   } catch (error) {
-    if (error instanceof FixOutcomeUnknownError) {
-      console.log(`${error.message}`);
-      console.log('Not sending it again. Look at the account in cTrader.');
+    if (!(error instanceof FixTimeoutError)) throw error;
+    // Fewer reports than the server announced, or none: not a list to rely on.
+    console.log(`Positions: ${error.message}`);
+  }
+
+  try {
+    const pending = await trade.massStatus();
+    console.log(`${pending.length} order(s) on the server`);
+  } catch (error) {
+    if (error instanceof FixBusinessRejectError) {
+      // The documentation says the server answers with a reject when it finds none.
+      console.log(`Order mass status: ${error.text ?? 'rejected without text'}`);
+    } else if (error instanceof FixTimeoutError) {
+      console.log(`Order mass status: ${error.message}`);
     } else {
-      console.log(`The order was refused: ${error.message}`);
+      throw error;
     }
   }
-}
 
-await trade.close();
-console.log('Trade connection: logged out');
+  if (order) {
+    console.log(`Sending a market order on the demo account: ${order.side} ${order.quantity} of symbol ${order.symbolId}`);
+    try {
+      const accepted = await trade.marketOrder(order);
+      console.log(`Answered with ${accepted.execType}; position ${accepted.positionId ?? '-'}`);
+      // Give the fill a moment to arrive before logging out.
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    } catch (error) {
+      if (error instanceof FixOutcomeUnknownError) {
+        console.log(`${error.message}`);
+        console.log('Not sending it again. Look at the account in cTrader.');
+      } else {
+        console.log(`The order did not go through: ${error.name}: ${error.message}`);
+      }
+    }
+  }
+} finally {
+  await trade.close();
+  console.log('Trade connection: closed');
+}
