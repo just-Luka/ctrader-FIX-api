@@ -30,6 +30,11 @@ const NINE = 0x39;
 const TRAILER_LENGTH = 7; // "10=" + three digits + SOH
 const MAX_BEGIN_STRING = 16;
 const MAX_LENGTH_DIGITS = 9;
+const EMPTY = Buffer.alloc(0);
+/** Smallest block of memory taken for pending bytes. */
+const MIN_STORE = 4096;
+/** A block larger than this is given back once nothing is pending. */
+const KEEP_STORE = 64 * 1024;
 
 function isDigit(byte: number | undefined): boolean {
   return byte !== undefined && byte >= ZERO && byte <= NINE;
@@ -76,12 +81,25 @@ function startAt(buffer: Buffer, offset: number): boolean {
  *   number of bytes arrived only if another message starts right after it.
  * - When no end is found before the next message starts (`8=FIX` right after
  *   a field delimiter), everything up to that point is dropped.
+ *
+ * Cost: the work done grows with the number of bytes received, however small
+ * the chunks are. Pending bytes sit in one block of memory that doubles when
+ * it is full, so a chunk is copied once, and a search that found nothing
+ * resumes where it stopped instead of starting over. A frame that is returned
+ * is a copy of its own; later input does not change it.
  */
 export class FrameSplitter {
-  private buffer: Buffer = Buffer.alloc(0);
+  /** Memory for the pending bytes, which are `store[head..tail)`. */
+  private store: Buffer = EMPTY;
+  private head = 0;
+  private tail = 0;
+  /** The pending bytes, as a view into `store`. Renewed whenever they change. */
+  private buffer: Buffer = EMPTY;
   private readonly maxBodyLength: number;
   /** Where the search for a trailer may resume while waiting for more bytes. */
   private scanFrom = 0;
+  /** The same, for the search made after a BodyLength turned out wrong. */
+  private recoverFrom = 0;
 
   constructor(options: FrameSplitterOptions = {}) {
     this.maxBodyLength = options.maxBodyLength ?? 4 * 1024 * 1024;
@@ -89,24 +107,48 @@ export class FrameSplitter {
 
   /** Bytes received that are not yet part of a returned frame. */
   get pendingBytes(): number {
-    return this.buffer.length;
+    return this.tail - this.head;
   }
 
   /** Forgets any partial frame. Call it when the connection is replaced. */
   reset(): void {
-    this.buffer = Buffer.alloc(0);
+    this.store = EMPTY;
+    this.buffer = EMPTY;
+    this.head = 0;
+    this.tail = 0;
     this.scanFrom = 0;
+    this.recoverFrom = 0;
   }
 
   push(chunk: Uint8Array): SplitResult[] {
     const results: SplitResult[] = [];
-    if (chunk.length > 0) {
-      this.buffer = this.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
-    }
+    if (chunk.length > 0) this.append(chunk);
     while (this.buffer.length > 0 && this.next(results)) {
       // keep going while frames or errors come out
     }
     return results;
+  }
+
+  /** Adds `chunk` behind the pending bytes, making room first when there is none. */
+  private append(chunk: Uint8Array): void {
+    const pending = this.tail - this.head;
+    const needed = pending + chunk.length;
+    if (this.tail + chunk.length > this.store.length) {
+      if (needed <= this.store.length >> 1) {
+        // At least half of the block is bytes already handed out: move the
+        // pending ones to the front.
+        this.store.copyWithin(0, this.head, this.tail);
+      } else {
+        const larger = Buffer.allocUnsafe(Math.max(needed * 2, MIN_STORE));
+        this.store.copy(larger, 0, this.head, this.tail);
+        this.store = larger;
+      }
+      this.head = 0;
+      this.tail = pending;
+    }
+    this.store.set(chunk, this.tail);
+    this.tail += chunk.length;
+    this.buffer = this.store.subarray(this.head, this.tail);
   }
 
   /** Handles the head of the buffer. Returns false when more bytes are needed. */
@@ -209,7 +251,7 @@ export class FrameSplitter {
   /** The declared length is wrong: find where the message really ends. */
   private recoverFromBadLength(results: SplitResult[], declared: number, bodyStart: number): boolean {
     const realEnd = this.findTrailer(bodyStart, false);
-    const nextStart = this.buffer.indexOf(START_AFTER_FIELD, bodyStart - 1);
+    const nextStart = this.buffer.indexOf(START_AFTER_FIELD, Math.max(bodyStart - 1, this.recoverFrom));
     // A trailer beyond the start of the next message belongs to that message.
     if (realEnd !== -1 && (nextStart === -1 || realEnd <= nextStart + 1)) {
       const actual = realEnd - TRAILER_LENGTH - bodyStart;
@@ -221,7 +263,10 @@ export class FrameSplitter {
       return true;
     }
     if (nextStart === -1 && this.buffer.length <= this.maxBodyLength) {
-      // No end and no later message yet: the rest of this one may still arrive.
+      // No end and no later message yet: the rest of this one may still
+      // arrive. Neither is in what has been read, except perhaps for a
+      // beginning in the last few bytes, so the next look starts there.
+      this.recoverFrom = Math.max(0, this.buffer.length - TRAILER_LENGTH - 1);
       return false;
     }
     return this.resync(results, new FixBodyLengthError(declared, undefined, maskFrame(this.buffer)));
@@ -234,7 +279,7 @@ export class FrameSplitter {
    */
   private findTrailer(from: number, needNextStart: boolean): number {
     const buffer = this.buffer;
-    let search = Math.max(from - 1, needNextStart ? this.scanFrom : 0);
+    let search = Math.max(from - 1, needNextStart ? this.scanFrom : this.recoverFrom);
     for (;;) {
       const soh = buffer.indexOf(SOH, search);
       if (soh === -1 || soh + 1 + TRAILER_LENGTH > buffer.length) {
@@ -291,7 +336,14 @@ export class FrameSplitter {
   }
 
   private consume(count: number): void {
-    this.buffer = this.buffer.subarray(count);
+    this.head += count;
+    if (this.head >= this.tail) {
+      this.head = 0;
+      this.tail = 0;
+      if (this.store.length > KEEP_STORE) this.store = EMPTY;
+    }
+    this.buffer = this.store.subarray(this.head, this.tail);
     this.scanFrom = 0;
+    this.recoverFrom = 0;
   }
 }

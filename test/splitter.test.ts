@@ -225,6 +225,75 @@ describe('FrameSplitter', () => {
   });
 });
 
+describe('FrameSplitter, cost of a stream that arrives in small pieces', () => {
+  // Work must grow with the number of bytes, not with its square. Each case
+  // feeds about 600 kB one byte at a time. A splitter that copies or reads
+  // again everything it holds on every byte needs several seconds for that
+  // (about seven when this was measured); one that does not needs a small
+  // fraction of a second, so the bound leaves it plenty of room.
+  const SIZE = 600_000;
+  const BOUND_MS = 2500;
+  const filler = 'x'.repeat(SIZE);
+
+  function dribble(splitter: FrameSplitter, bytes: Buffer): SplitResult[] {
+    const results: SplitResult[] = [];
+    for (let i = 0; i < bytes.length; i++) results.push(...splitter.push(bytes.subarray(i, i + 1)));
+    return results;
+  }
+
+  it('one large frame', () => {
+    const big = encodeMessage([[35, 'B'], [34, '2'], [58, filler]]);
+    const splitter = new FrameSplitter();
+    const started = performance.now();
+    const results = dribble(splitter, Buffer.concat([A, big, C]));
+    expect(performance.now() - started).toBeLessThan(BOUND_MS);
+    expect(frames(results)).toEqual([A, big, C]);
+    expect(errors(results)).toEqual([]);
+    expect(splitter.pendingBytes).toBe(0);
+  });
+
+  it('a large frame whose BodyLength is too short, so that its end has to be searched for', () => {
+    const big = withLength(encodeMessage([[35, 'B'], [34, '2'], [58, filler]]), () => 5);
+    const splitter = new FrameSplitter();
+    const started = performance.now();
+    const results = dribble(splitter, Buffer.concat([big, C]));
+    expect(performance.now() - started).toBeLessThan(BOUND_MS);
+    expect(frames(results)).toEqual([C]);
+    expect(errors(results)).toHaveLength(1);
+    expect(errors(results)[0]).toBeInstanceOf(FixBodyLengthError);
+    expect((errors(results)[0] as FixBodyLengthError).actual).toBe(big.length - 7 - big.indexOf('35=B'));
+  });
+
+  it('a large frame whose BodyLength is beyond the limit', () => {
+    const big = withLength(encodeMessage([[35, 'B'], [34, '2'], [58, filler]]), () => 99_000_000);
+    const splitter = new FrameSplitter();
+    const started = performance.now();
+    const results = dribble(splitter, Buffer.concat([big, C]));
+    expect(performance.now() - started).toBeLessThan(BOUND_MS);
+    expect(frames(results)).toEqual([C]);
+    expect(errors(results)).toHaveLength(1);
+  });
+
+  it('many small frames, with nothing held once they are out', () => {
+    const splitter = new FrameSplitter();
+    const stream = Buffer.concat(Array.from({ length: 4000 }, (_unused, index) => [A, B, C][index % 3]!));
+    const started = performance.now();
+    const results = dribble(splitter, stream);
+    expect(performance.now() - started).toBeLessThan(BOUND_MS);
+    expect(frames(results)).toHaveLength(4000);
+    expect(splitter.pendingBytes).toBe(0);
+  });
+
+  it('hands out frames that later input does not change', () => {
+    const splitter = new FrameSplitter();
+    const first = frames(splitter.push(Buffer.concat([A, B.subarray(0, 10)])));
+    const copy = Buffer.from(first[0]!);
+    const rest = frames(splitter.push(Buffer.concat([B.subarray(10), C, A, B, C])));
+    expect(first[0]).toEqual(copy);
+    expect(rest).toEqual([B, C, A, B, C]);
+  });
+});
+
 describe('FrameSplitter, generated streams', () => {
   const VALUE_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:;=|-_/+*()<>!?';
 
