@@ -1,4 +1,4 @@
-import { toDecimalString, type DecimalInput } from '../codec/decimal.js';
+import { decimalToScaled, toDecimalString, type DecimalInput } from '../codec/decimal.js';
 import type { FixField, FixMessage } from '../codec/message.js';
 import { MsgType, Tag } from '../codec/tags.js';
 import { formatUtcTimestamp } from '../codec/time.js';
@@ -13,7 +13,10 @@ export interface OrderParams {
   /** FIX symbol id (55). */
   symbolId: number;
   side: Side;
-  /** OrderQty (38) in units of the symbol, at most two decimal places. Decimal text or a number. */
+  /**
+   * OrderQty (38) in units of the symbol: above zero and no finer than 0.01.
+   * Decimal text or a number. Anything else is refused before sending.
+   */
   quantity: DecimalInput;
   /**
    * ClOrdID (11). Leave it out and the client's id generator makes one. Give
@@ -81,6 +84,30 @@ type ExecutionHandler = (report: ExecutionReport) => void;
 type OrderRequestKind = 'new' | 'cancel' | 'replace' | 'status';
 
 const ORD_TYPE: Readonly<Record<OrderType, string>> = { MARKET: '1', LIMIT: '2', STOP: '3' };
+
+/**
+ * OrderQty (38) as wire text. The Rules of Engagement give it "a maximum
+ * precision" of 0.01, so anything finer, and anything not above zero, is
+ * refused here instead of being sent.
+ */
+function quantityText(value: DecimalInput): string {
+  let text: string;
+  let hundredths: bigint;
+  try {
+    text = toDecimalString(value);
+  } catch {
+    throw new CTraderFixError(`quantity must be a number in plain decimal notation, not ${String(value)}`);
+  }
+  try {
+    hundredths = decimalToScaled(text, 2);
+  } catch {
+    throw new CTraderFixError(`quantity ${text} is finer than 0.01, the precision the server takes`);
+  }
+  if (hundredths <= 0n || text.startsWith('+')) {
+    throw new CTraderFixError(`quantity must be above zero and written without a sign, not ${text}`);
+  }
+  return text;
+}
 
 function checkId(name: string, value: string): string {
   if (typeof value !== 'string' || value === '') throw new CTraderFixError(`${name} must be a non-empty string`);
@@ -166,7 +193,7 @@ export class TradeClient extends FixClient {
         [Tag.Symbol, String(symbolIdOf(String(params.symbolId)))],
         [Tag.Side, params.side === 'BUY' ? '1' : '2'],
         [Tag.TransactTime, formatUtcTimestamp(Date.now())],
-        [Tag.OrderQty, toDecimalString(params.quantity)],
+        [Tag.OrderQty, quantityText(params.quantity)],
         [Tag.OrdType, ordType],
       ];
       if (params.type === 'LIMIT') body.push([Tag.Price, toDecimalString(params.price!)]);
@@ -197,7 +224,7 @@ export class TradeClient extends FixClient {
       const clOrdId = checkId('clOrdId', params.clOrdId ?? this.nextId());
       const body: FixField[] = [[Tag.OrigClOrdID, checkId('origClOrdId', params.origClOrdId)]];
       if (params.orderId !== undefined) body.push([Tag.OrderID, checkId('orderId', params.orderId)]);
-      body.push([Tag.ClOrdID, clOrdId], [Tag.OrderQty, toDecimalString(params.quantity)]);
+      body.push([Tag.ClOrdID, clOrdId], [Tag.OrderQty, quantityText(params.quantity)]);
       if (params.price !== undefined) body.push([Tag.Price, toDecimalString(params.price)]);
       if (params.stopPrice !== undefined) body.push([Tag.StopPx, toDecimalString(params.stopPrice)]);
       if (params.expireTime !== undefined) {

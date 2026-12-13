@@ -438,12 +438,37 @@ describe('orders', () => {
       trade.newOrder({ type: 'LIMIT', symbolId: 1, side: 'BUY', quantity: 1 }),
       trade.newOrder({ type: 'STOP', symbolId: 1, side: 'BUY', quantity: 1 }),
       trade.marketOrder({ symbolId: 1, side: 'HOLD' as never, quantity: 1 }),
-      trade.marketOrder({ symbolId: 1, side: 'BUY', quantity: '1e3' }),
       trade.marketOrder({ symbolId: 1.5, side: 'BUY', quantity: 1 }),
-      trade.marketOrder({ symbolId: 1, side: 'BUY', quantity: Number.NaN }),
     ];
     for (const promise of bad) expect(await rejection(promise)).toBeInstanceOf(CTraderFixError);
     expect(sim.received('D')).toHaveLength(0);
+  });
+});
+
+describe('order quantity', () => {
+  it('must be above zero with at most two decimal places, or nothing is sent', async () => {
+    const trade = track(await connectTrade(sim));
+    for (const quantity of ['-5', '0', '0.00', '1.005', '0.001', '+5', 0.0000001, -1, 0, Number.NaN, '1e3', '', ' 5']) {
+      const order = await rejection(trade.marketOrder({ symbolId: 1, side: 'BUY', quantity }));
+      expect(order, String(quantity)).toBeInstanceOf(CTraderFixError);
+      expect(order.message, String(quantity)).toMatch(/quantity/);
+      const replace = await rejection(trade.replaceOrder({ origClOrdId: 'x', quantity }));
+      expect(replace, String(quantity)).toBeInstanceOf(CTraderFixError);
+    }
+    await sleep(30);
+    expect(sim.received('D')).toHaveLength(0);
+    expect(sim.received('G')).toHaveLength(0);
+    // No sequence number was used: the next message is number 2.
+    await trade.positions();
+    expect(sim.received('AN')[0]!.get(34)).toBe('2');
+  });
+
+  it('goes on the wire with the digits it was given', async () => {
+    const trade = track(await connectTrade(sim));
+    for (const quantity of ['0.01', '1000', 2500.5, '10.10', '7.000', 1e3]) {
+      await trade.marketOrder({ symbolId: 1, side: 'BUY', quantity });
+    }
+    expect(sim.received('D').map(message => message.get(38))).toEqual(['0.01', '1000', '2500.5', '10.10', '7.000', '1000']);
   });
 });
 
@@ -487,12 +512,6 @@ describe('rejected requests', () => {
     expect((await trade.marketOrder({ symbolId: 1, side: 'BUY', quantity: 1000 })).execType).toBe('NEW');
   });
 
-  it('rejects a quantity the server does not accept', async () => {
-    const trade = track(await connectTrade(sim));
-    const error = await rejection(trade.marketOrder({ symbolId: 1, side: 'BUY', quantity: '0.001' }));
-    expect(error).toBeInstanceOf(FixBusinessRejectError);
-    expect((error as FixBusinessRejectError).text).toContain('OrderQty 0.001');
-  });
 });
 
 describe('cancel and replace', () => {

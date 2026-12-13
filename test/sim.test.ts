@@ -284,6 +284,20 @@ describe('simulator on a bare socket', () => {
     expect(answer.get(373)).toBe('1');
   });
 
+  it('refuses a quantity that is not above zero or has more than two decimal places', async () => {
+    sim = await FixSimulator.start();
+    const raw = await peer('TRADE');
+    raw.logon();
+    await raw.next(1);
+    const order = (id: string, quantity: string): FixField[] => [[11, id], [55, '1'], [54, '1'], [60, formatUtcTimestamp(Date.now())], [38, quantity], [40, '1']];
+    raw.send('D', order('a', '0.001'));
+    raw.send('D', order('b', '0'));
+    raw.send('D', order('c', '-5'));
+    const answers = (await raw.next(4)).slice(1);
+    expect(answers.map(message => [message.msgType, message.get(379)])).toEqual([['j', 'a'], ['j', 'b'], ['j', 'c']]);
+    expect(answers[0]!.get(58)).toContain('OrderQty 0.001');
+  });
+
   it('asks for a resend when the client skips a number, and logs out when the number goes backwards', async () => {
     sim = await FixSimulator.start();
     const raw = await peer('TRADE');
