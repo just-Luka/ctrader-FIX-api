@@ -1,0 +1,416 @@
+import { toDecimalString, type DecimalInput } from '../codec/decimal.js';
+import type { FixField, FixMessage } from '../codec/message.js';
+import { MsgType, Tag } from '../codec/tags.js';
+import { formatUtcTimestamp } from '../codec/time.js';
+import { CTraderFixError, FixOrderCancelRejectError, FixRequestFailedError } from '../errors.js';
+import { FixClient, type ClientOptions } from './client.js';
+import { FixOrderRejectedError } from './errors.js';
+import { parseExecutionReport, parsePositionReport, symbolIdOf } from './mapping.js';
+import type { ExecutionReport, OrderType, Position, Side } from './types.js';
+
+/** What every new order needs. */
+export interface OrderParams {
+  /** FIX symbol id (55). */
+  symbolId: number;
+  side: Side;
+  /** OrderQty (38) in units of the symbol, at most two decimal places. Decimal text or a number. */
+  quantity: DecimalInput;
+  /**
+   * ClOrdID (11). Leave it out and the client's id generator makes one. Give
+   * your own when you want to know the id before the order is sent, so that
+   * you can ask about the order after a crash or a lost answer.
+   */
+  clOrdId?: string;
+  /** PosMaintRptID (721): add to or reduce this position instead of opening a new one. Hedged accounts only. */
+  positionId?: string;
+  /** Designation (494): a free label stored with the order. */
+  label?: string;
+}
+
+export interface LimitOrderParams extends OrderParams {
+  /** Price (44): the worst price the order may fill at. */
+  price: DecimalInput;
+  /** ExpireTime (126). With it the order is Good Till Date, without it Good Till Cancel. */
+  expireTime?: Date;
+}
+
+export interface StopOrderParams extends OrderParams {
+  /** StopPx (99): the price that triggers the order. */
+  stopPrice: DecimalInput;
+  /** ExpireTime (126). With it the order is Good Till Date, without it Good Till Cancel. */
+  expireTime?: Date;
+}
+
+/** Parameters of `newOrder`, the form behind `marketOrder`, `limitOrder` and `stopOrder`. */
+export interface NewOrderParams extends OrderParams {
+  type: OrderType;
+  price?: DecimalInput;
+  stopPrice?: DecimalInput;
+  expireTime?: Date;
+}
+
+export interface CancelOrderParams {
+  /** OrigClOrdID (41): the ClOrdID of the order to cancel. */
+  origClOrdId: string;
+  /** OrderID (37): the server's id of the order, when known. */
+  orderId?: string;
+  /** ClOrdID (11) of this cancel request. Generated when left out. */
+  clOrdId?: string;
+}
+
+export interface ReplaceOrderParams {
+  /** OrigClOrdID (41): the ClOrdID of the order to amend. */
+  origClOrdId: string;
+  /** OrderID (37): the server's id of the order. The documentation calls this the preferable way to name it. */
+  orderId?: string;
+  /** OrderQty (38): the quantity after the change. Required even when it stays the same. */
+  quantity: DecimalInput;
+  /** Price (44): new limit price. Limit orders only. */
+  price?: DecimalInput;
+  /** StopPx (99): new stop price. Stop orders only. */
+  stopPrice?: DecimalInput;
+  /** ExpireTime (126): new expiry. */
+  expireTime?: Date;
+  /** ClOrdID (11) of this replace request. Generated when left out. */
+  clOrdId?: string;
+}
+
+type ExecutionHandler = (report: ExecutionReport) => void;
+
+/** What an order-like request is waiting for. */
+type OrderRequestKind = 'new' | 'cancel' | 'replace' | 'status';
+
+const ORD_TYPE: Readonly<Record<OrderType, string>> = { MARKET: '1', LIMIT: '2', STOP: '3' };
+
+function checkId(name: string, value: string): string {
+  if (typeof value !== 'string' || value === '') throw new CTraderFixError(`${name} must be a non-empty string`);
+  return value;
+}
+
+/**
+ * The trade connection (TargetSubID `TRADE`): orders, order status and
+ * positions.
+ *
+ * ```ts
+ * const trade = await TradeClient.connect({ host, senderCompId, password });
+ * trade.onExecution(report => console.log(report.execType, report.clOrdId));
+ * const accepted = await trade.marketOrder({ symbolId: 1, side: 'BUY', quantity: '1000' });
+ * await trade.close();
+ * ```
+ *
+ * Order methods resolve with the first Execution Report that answers the
+ * request, normally `NEW`. Later reports, such as the fill of a market order,
+ * arrive through `onExecution`. They reject with:
+ *
+ * - `FixOrderRejectedError`, `FixBusinessRejectError` or
+ *   `FixOrderCancelRejectError` when the server refused the request;
+ * - `FixOutcomeUnknownError` when no answer was seen. The request may have
+ *   been executed. This client never sends it again by itself.
+ * - `FixConnectionError` when the session was not logged on, so that nothing
+ *   was sent.
+ */
+export class TradeClient extends FixClient {
+  private readonly executionHandlers = new Set<ExecutionHandler>();
+
+  private constructor(options: ClientOptions) {
+    super('TRADE', options);
+  }
+
+  /** Connects to the trade connection and logs on. */
+  static async connect(options: ClientOptions): Promise<TradeClient> {
+    const client = new TradeClient(options);
+    await client.open();
+    return client;
+  }
+
+  /** Called for every Execution Report, including the ones that settle a request. */
+  onExecution(handler: ExecutionHandler): () => void {
+    this.executionHandlers.add(handler);
+    return () => this.executionHandlers.delete(handler);
+  }
+
+  /** A market order. The server treats it as Immediate or Cancel. */
+  marketOrder(params: OrderParams): Promise<ExecutionReport> {
+    return this.newOrder({ ...params, type: 'MARKET' });
+  }
+
+  /** A limit order: Good Till Cancel, or Good Till Date when `expireTime` is given. */
+  limitOrder(params: LimitOrderParams): Promise<ExecutionReport> {
+    return this.newOrder({ ...params, type: 'LIMIT' });
+  }
+
+  /** A stop order: Good Till Cancel, or Good Till Date when `expireTime` is given. */
+  stopOrder(params: StopOrderParams): Promise<ExecutionReport> {
+    return this.newOrder({ ...params, type: 'STOP' });
+  }
+
+  /** New Order Single (35=D). */
+  newOrder(params: NewOrderParams): Promise<ExecutionReport> {
+    return this.attempt(() => {
+      const ordType = ORD_TYPE[params.type];
+      if (ordType === undefined) throw new CTraderFixError(`Unknown order type: ${String(params.type)}`);
+      if (params.side !== 'BUY' && params.side !== 'SELL') {
+        throw new CTraderFixError(`side must be BUY or SELL, not ${String(params.side)}`);
+      }
+      if (params.type === 'LIMIT' && params.price === undefined) {
+        throw new CTraderFixError('A limit order needs a price');
+      }
+      if (params.type === 'STOP' && params.stopPrice === undefined) {
+        throw new CTraderFixError('A stop order needs a stopPrice');
+      }
+      const clOrdId = checkId('clOrdId', params.clOrdId ?? this.nextId());
+      // Field order follows the table in the Rules of Engagement. TimeInForce
+      // (59) is not sent: the documentation calls it deprecated and ignored.
+      const body: FixField[] = [
+        [Tag.ClOrdID, clOrdId],
+        [Tag.Symbol, String(symbolIdOf(String(params.symbolId)))],
+        [Tag.Side, params.side === 'BUY' ? '1' : '2'],
+        [Tag.TransactTime, formatUtcTimestamp(Date.now())],
+        [Tag.OrderQty, toDecimalString(params.quantity)],
+        [Tag.OrdType, ordType],
+      ];
+      if (params.type === 'LIMIT') body.push([Tag.Price, toDecimalString(params.price!)]);
+      if (params.type === 'STOP') body.push([Tag.StopPx, toDecimalString(params.stopPrice!)]);
+      if (params.expireTime !== undefined && params.type !== 'MARKET') {
+        body.push([Tag.ExpireTime, formatUtcTimestamp(params.expireTime, false)]);
+      }
+      if (params.positionId !== undefined) body.push([Tag.PosMaintRptID, checkId('positionId', params.positionId)]);
+      if (params.label !== undefined) body.push([Tag.Designation, checkId('label', params.label)]);
+      return this.orderRequest('new', clOrdId, 'NewOrderSingle', MsgType.NewOrderSingle, body);
+    });
+  }
+
+  /** Order Cancel Request (35=F). Resolves with the `CANCELED` report. */
+  cancelOrder(params: CancelOrderParams): Promise<ExecutionReport> {
+    return this.attempt(() => {
+      const clOrdId = checkId('clOrdId', params.clOrdId ?? this.nextId());
+      const body: FixField[] = [[Tag.OrigClOrdID, checkId('origClOrdId', params.origClOrdId)]];
+      if (params.orderId !== undefined) body.push([Tag.OrderID, checkId('orderId', params.orderId)]);
+      body.push([Tag.ClOrdID, clOrdId]);
+      return this.orderRequest('cancel', clOrdId, 'OrderCancelRequest', MsgType.OrderCancelRequest, body);
+    });
+  }
+
+  /** Order Cancel/Replace Request (35=G): changes quantity, price or expiry of a pending order. Resolves with the `REPLACED` report. */
+  replaceOrder(params: ReplaceOrderParams): Promise<ExecutionReport> {
+    return this.attempt(() => {
+      const clOrdId = checkId('clOrdId', params.clOrdId ?? this.nextId());
+      const body: FixField[] = [[Tag.OrigClOrdID, checkId('origClOrdId', params.origClOrdId)]];
+      if (params.orderId !== undefined) body.push([Tag.OrderID, checkId('orderId', params.orderId)]);
+      body.push([Tag.ClOrdID, clOrdId], [Tag.OrderQty, toDecimalString(params.quantity)]);
+      if (params.price !== undefined) body.push([Tag.Price, toDecimalString(params.price)]);
+      if (params.stopPrice !== undefined) body.push([Tag.StopPx, toDecimalString(params.stopPrice)]);
+      if (params.expireTime !== undefined) {
+        body.push([Tag.ExpireTime, formatUtcTimestamp(params.expireTime, false)]);
+      }
+      return this.orderRequest(
+        'replace',
+        clOrdId,
+        'OrderCancelReplaceRequest',
+        MsgType.OrderCancelReplaceRequest,
+        body,
+      );
+    });
+  }
+
+  /**
+   * Order Status Request (35=H): the current state of the order with this
+   * ClOrdID. Rejects with `FixBusinessRejectError` when the server does not
+   * know it. This is the call to make after a `FixOutcomeUnknownError`.
+   */
+  orderStatus(clOrdId: string, side?: Side): Promise<ExecutionReport> {
+    return this.attempt(() => {
+      const body: FixField[] = [[Tag.ClOrdID, checkId('clOrdId', clOrdId)]];
+      if (side !== undefined) body.push([Tag.Side, side === 'BUY' ? '1' : '2']);
+      return this.request<ExecutionReport>({
+        key: `ord:${clOrdId}`,
+        refId: clOrdId,
+        label: 'OrderStatusRequest',
+        changesState: false,
+        msgType: MsgType.OrderStatusRequest,
+        body,
+        data: 'status' satisfies OrderRequestKind,
+      });
+    });
+  }
+
+  /**
+   * Order Mass Status Request (35=AF): one report per order the server holds.
+   * `issuedBefore` limits it to orders created before that time.
+   *
+   * The documentation says the server answers with a Business Message Reject
+   * when it finds no orders; this method then rejects with
+   * `FixBusinessRejectError`, whose `text` is the server's own.
+   */
+  massStatus(options: { issuedBefore?: Date } = {}): Promise<ExecutionReport[]> {
+    return this.attempt(() => {
+      const id = this.nextId();
+      const body: FixField[] = [
+        [Tag.MassStatusReqID, id],
+        [Tag.MassStatusReqType, '7'],
+      ];
+      if (options.issuedBefore !== undefined) {
+        body.push([Tag.IssueDate, formatUtcTimestamp(options.issuedBefore)]);
+      }
+      return this.request<ExecutionReport[]>({
+        key: `mass:${id}`,
+        refId: id,
+        label: 'OrderMassStatusRequest',
+        changesState: false,
+        msgType: MsgType.OrderMassStatusRequest,
+        body,
+        data: [] as ExecutionReport[],
+        // Reports without TotNumReports give no way to know which is the
+        // last; hand over what has arrived when the wait is over.
+        onTimeout: pending => {
+          const collected = pending.data as ExecutionReport[];
+          return collected.length > 0 ? { value: collected } : undefined;
+        },
+      });
+    });
+  }
+
+  /**
+   * Request for Positions (35=AN): the open positions of the account, or the
+   * one with `positionId`. Resolves with an empty list when there are none.
+   */
+  positions(options: { positionId?: string } = {}): Promise<Position[]> {
+    return this.attempt(() => {
+      const id = this.nextId();
+      const body: FixField[] = [[Tag.PosReqID, id]];
+      if (options.positionId !== undefined) {
+        body.push([Tag.PosMaintRptID, checkId('positionId', options.positionId)]);
+      }
+      return this.request<Position[]>({
+        key: `pos:${id}`,
+        refId: id,
+        label: 'RequestForPositions',
+        changesState: false,
+        msgType: MsgType.RequestForPositions,
+        body,
+        data: [] as Position[],
+        onTimeout: pending => {
+          const collected = pending.data as Position[];
+          return collected.length > 0 ? { value: collected } : undefined;
+        },
+      });
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+
+  /** Turns a thrown validation error into a rejected promise, so callers have one way to catch. */
+  private attempt<T>(action: () => Promise<T>): Promise<T> {
+    try {
+      return action();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  private orderRequest(
+    kind: OrderRequestKind,
+    clOrdId: string,
+    label: string,
+    msgType: string,
+    body: FixField[],
+  ): Promise<ExecutionReport> {
+    return this.request<ExecutionReport>({
+      key: `ord:${clOrdId}`,
+      refId: clOrdId,
+      label,
+      changesState: true,
+      msgType,
+      body,
+      data: kind,
+    });
+  }
+
+  protected override handleMessage(message: FixMessage, possDup: boolean): boolean {
+    switch (message.msgType) {
+      case MsgType.ExecutionReport:
+        this.handleExecutionReport(parseExecutionReport(message, possDup));
+        return true;
+      case MsgType.OrderCancelReject:
+        this.handleCancelReject(message);
+        return true;
+      case MsgType.PositionReport:
+        this.handlePositionReport(message);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private handleExecutionReport(report: ExecutionReport): void {
+    const massId = report.execType === 'ORDER_STATUS' ? report.massStatusReqId : report.raw.get(Tag.MassStatusReqID);
+    const mass = massId === undefined ? undefined : this.pendingRequest(`mass:${massId}`);
+    if (mass !== undefined) {
+      const collected = mass.data as ExecutionReport[];
+      collected.push(report);
+      const total = report.raw.getInt(Tag.TotNumReports);
+      if (total !== undefined && collected.length >= total) this.resolvePending(mass.key, collected);
+    } else if (report.clOrdId !== undefined) {
+      const key = `ord:${report.clOrdId}`;
+      const pending = this.pendingRequest(key);
+      if (pending === undefined) {
+        // Nobody is waiting for this one.
+      } else if (pending.data === 'status' && report.possDup && report.execType !== 'ORDER_STATUS') {
+        // A report from the past, sent again after a gap, says what the order
+        // was, not what it is: it does not answer a status request.
+      } else {
+        if (report.execType === 'REJECTED' && pending.data !== 'status') {
+          this.rejectPending(key, new FixOrderRejectedError(report));
+        } else {
+          this.resolvePending(key, report);
+        }
+      }
+    }
+    for (const handler of [...this.executionHandlers]) this.safely(() => handler(report));
+  }
+
+  private handleCancelReject(message: FixMessage): void {
+    const fields: ConstructorParameters<typeof FixOrderCancelRejectError>[0] = {
+      clOrdId: message.get(Tag.ClOrdID) ?? '',
+    };
+    const origClOrdId = message.get(Tag.OrigClOrdID);
+    const orderId = message.get(Tag.OrderID);
+    const ordStatus = message.get(Tag.OrdStatus);
+    const responseTo = message.get(Tag.CxlRejResponseTo);
+    const text = message.get(Tag.Text);
+    if (origClOrdId !== undefined) fields.origClOrdId = origClOrdId;
+    if (orderId !== undefined) fields.orderId = orderId;
+    if (ordStatus !== undefined) fields.ordStatus = ordStatus;
+    if (responseTo !== undefined) fields.responseTo = responseTo;
+    if (text !== undefined) fields.text = text;
+    const error = new FixOrderCancelRejectError(fields);
+    if (!this.rejectPending(`ord:${fields.clOrdId}`, error)) this.emitError(error);
+  }
+
+  private handlePositionReport(message: FixMessage): void {
+    const key = `pos:${message.get(Tag.PosReqID) ?? ''}`;
+    const pending = this.pendingRequest(key);
+    if (pending === undefined) {
+      this.emitError(new CTraderFixError(`Position Report for an unknown request: ${message.toString()}`));
+      return;
+    }
+    const result = message.get(Tag.PosReqResult) ?? '0';
+    if (result === '2') {
+      this.resolvePending(key, []);
+      return;
+    }
+    if (result !== '0') {
+      this.rejectPending(key, new FixRequestFailedError(MsgType.PositionReport, result, message.get(Tag.Text)));
+      return;
+    }
+    const collected = pending.data as Position[];
+    try {
+      collected.push(parsePositionReport(message));
+    } catch (error) {
+      this.rejectPending(key, error as Error);
+      return;
+    }
+    const total = message.getInt(Tag.TotalNumPosReports);
+    if (total === undefined || collected.length >= total) this.resolvePending(key, collected);
+  }
+}
