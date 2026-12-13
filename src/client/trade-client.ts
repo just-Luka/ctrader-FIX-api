@@ -3,7 +3,7 @@ import type { FixField, FixMessage } from '../codec/message.js';
 import { MsgType, Tag } from '../codec/tags.js';
 import { formatUtcTimestamp } from '../codec/time.js';
 import { CTraderFixError, FixOrderCancelRejectError, FixRequestFailedError } from '../errors.js';
-import { FixClient, type ClientOptions } from './client.js';
+import { FixClient, checkFixText, type ClientOptions } from './client.js';
 import { FixOrderRejectedError } from './errors.js';
 import { parseExecutionReport, parsePositionReport, symbolIdOf } from './mapping.js';
 import type { ExecutionReport, OrderType, Position, Side } from './types.js';
@@ -84,7 +84,7 @@ const ORD_TYPE: Readonly<Record<OrderType, string>> = { MARKET: '1', LIMIT: '2',
 
 function checkId(name: string, value: string): string {
   if (typeof value !== 'string' || value === '') throw new CTraderFixError(`${name} must be a non-empty string`);
-  return value;
+  return checkFixText(name, value);
 }
 
 /**

@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type * as tls from 'node:tls';
 import type { FixField, FixMessage } from '../codec/message.js';
 import { MsgType, Tag } from '../codec/tags.js';
+import { unencodableReason } from '../codec/encode.js';
 import {
   CTraderFixError,
   FixBusinessRejectError,
@@ -91,6 +92,21 @@ export function environmentOf(senderCompId: string): Environment {
   return first.toLowerCase() === 'demo' ? 'demo' : 'live';
 }
 
+/**
+ * Returns `value` when it can be written as a FIX field, and throws otherwise.
+ * The error names the option or parameter and never quotes the value.
+ */
+export function checkFixText(name: string, value: string): string {
+  const reason = unencodableReason(value);
+  if (reason !== undefined) {
+    throw new CTraderFixError(
+      `${name} cannot be sent in a FIX message: it ${reason}. ` +
+        'A value may hold the characters U+0000 to U+00FF (ISO 8859-1) except U+0001, and may not be empty.',
+    );
+  }
+  return value;
+}
+
 /** The default id generator: eight random characters and a counter, letters and digits only. */
 export function createIdGenerator(prefix?: string): () => string {
   const head = prefix ?? BigInt(`0x${randomBytes(6).toString('hex')}`).toString(36).padStart(8, '0').slice(-8);
@@ -158,6 +174,13 @@ export abstract class FixClient {
     if (typeof options.password !== 'string' || options.password === '') {
       throw new CTraderFixError('password is required');
     }
+    // Everything that goes into the Logon is checked now, so that a value
+    // that cannot be written fails here and not as a Logon nobody answers.
+    checkFixText('senderCompId', options.senderCompId);
+    checkFixText('password', options.password);
+    if (options.username !== undefined) checkFixText('username', options.username);
+    if (options.senderSubId !== undefined) checkFixText('senderSubId', options.senderSubId);
+    if (options.targetCompId !== undefined) checkFixText('targetCompId', options.targetCompId);
     this.kind = kind;
     this.environment = environmentOf(options.senderCompId);
     if (this.environment === 'live' && options.allowLive !== true) {

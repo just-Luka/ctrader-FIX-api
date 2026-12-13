@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { inspect } from 'node:util';
 import {
+  CTraderFixError,
   FixParseError,
+  FixTimeoutError,
   type CloseInfo,
   type ExecutionReport,
   type TradeClient,
 } from '../src/index.js';
 import { rawFrame, sleep, waitFor } from './helpers.js';
-import { accepted, scriptedServer, tradeClientFor, type ScriptedServer } from './scripted-server.js';
+import { accepted, quoteClientFor, scriptedServer, tradeClientFor, type ScriptedServer } from './scripted-server.js';
 
 // What the client does when the other side misbehaves in ways the simulator
 // never does. Each test scripts its own server.
@@ -79,5 +82,78 @@ describe('a well-framed message that is not valid FIX', () => {
     const next = trade.marketOrder(ORDER);
     expect((await next).execType).toBe('NEW');
     expect(server.of('2')).toEqual([]);
+  });
+});
+
+describe('a value that cannot be written as FIX', () => {
+  const answering = () => scriptedServer((message, s) => {
+    if (message.msgType === 'D') s.send('8', accepted(message));
+  });
+
+  it('is refused before anything is sent, and uses up no sequence number', async () => {
+    server = await answering();
+    trade = await tradeClientFor(server);
+    const seen = watch(trade);
+
+    const bad = [
+      trade.marketOrder({ ...ORDER, label: '\u{1F680} breakout' }),
+      trade.marketOrder({ ...ORDER, label: '\u4e70\u5165' }),
+      trade.marketOrder({ ...ORDER, clOrdId: 'a\x0138=999' }),
+      trade.marketOrder({ ...ORDER, positionId: 'p\x01' }),
+      trade.cancelOrder({ origClOrdId: 'x\x01y' }),
+      trade.replaceOrder({ origClOrdId: 'x', orderId: '\u00e9\u0142', quantity: 1 }),
+      trade.orderStatus('caf\u0142'),
+    ];
+    for (const promise of bad) {
+      const error = await promise.then(() => undefined, (reason: unknown) => reason);
+      expect(error).toBeInstanceOf(CTraderFixError);
+      expect((error as Error).message).toMatch(/cannot be sent in a FIX message/);
+    }
+    // Latin-1 beyond ASCII and "=" inside a value are legal FIX.
+    const fine = await trade.marketOrder({ ...ORDER, label: 'caf\u00e9 = ok', clOrdId: 'a=b' });
+    expect(fine.execType).toBe('NEW');
+
+    await sleep(30);
+    expect(server.received.map(message => `${message.msgType}:${message.seqNum}`)).toEqual(['A:1', 'D:2']);
+    expect(server.of('D')[0]!.get(494)).toBe('caf\u00e9 = ok');
+    expect(server.of('D')[0]!.get(11)).toBe('a=b');
+    expect(seen.errors).toEqual([]);
+  });
+
+  it('from the id generator is caught by the encoder, still before a sequence number is taken', async () => {
+    server = await answering();
+    let n = 0;
+    trade = await tradeClientFor(server, { generateId: () => (++n === 1 ? 'id\u2603' : `id${n}`) });
+    const error = await trade.positions().then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixParseError);
+    expect((error as Error).message).toContain('Tag 710');
+    expect((await trade.marketOrder(ORDER)).execType).toBe('NEW');
+    expect(server.received.map(message => `${message.msgType}:${message.seqNum}`)).toEqual(['A:1', 'D:2']);
+  });
+
+  it('in the logon options fails connect() at once with the real cause, and without showing the password', async () => {
+    server = await scriptedServer();
+    const cases: Array<[string, Record<string, string>]> = [
+      ['password', { password: 'S3cr3t-\u4e2d' }],
+      ['password', { password: 'S3cr3t-\x0135=D' }],
+      ['senderCompId', { senderCompId: 'demo.br\u014dker.1' }],
+      ['username', { username: '12\x0134' }],
+      ['senderSubId', { senderSubId: '\u{1F600}' }],
+      ['targetCompId', { targetCompId: 'c\u015aerver' }],
+    ];
+    for (const [name, extra] of cases) {
+      const started = Date.now();
+      const error = await tradeClientFor(server, { logonTimeoutMs: 5000, ...extra }).then(() => undefined, (reason: unknown) => reason);
+      expect(error).toBeInstanceOf(CTraderFixError);
+      expect(error).not.toBeInstanceOf(FixTimeoutError);
+      expect((error as Error).message).toContain(name);
+      expect((error as Error).message).toMatch(/cannot be sent in a FIX message/);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(inspect(error, { depth: 8 }) + String((error as Error).stack)).not.toContain('S3cr3t');
+    }
+    const quoteError = await quoteClientFor(server, { password: 'x\u4e2d' }).then(() => undefined, (reason: unknown) => reason);
+    expect(quoteError).toBeInstanceOf(CTraderFixError);
+    await sleep(30);
+    expect(server.received).toEqual([]);
   });
 });

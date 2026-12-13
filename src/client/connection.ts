@@ -118,15 +118,20 @@ export class FixConnection {
 
   /**
    * Sends an application message and returns the sequence number it was given.
-   * Throws `FixConnectionError`, without sending anything, when the session
-   * is not logged on.
+   * Throws, without sending anything and without using up a sequence number,
+   * `FixConnectionError` when the session is not logged on and `FixParseError`
+   * when a value cannot be written as FIX.
    */
   send(msgType: string, body: readonly FixField[]): number {
     if (this.state.status !== 'active') {
       throw new FixConnectionError('The session is not logged on; nothing was sent');
     }
     const seqNum = this.state.nextOutSeq;
-    this.feed({ type: 'send', now: this.settings.now(), msgType, body });
+    const now = this.settings.now();
+    // Encode once before the session hears of it: a value that cannot be
+    // written throws here, and then no sequence number has been used up.
+    encodeMessage(buildOutboundFields(this.settings.ids, { msgType, seqNum, body }, now));
+    this.feed({ type: 'send', now, msgType, body });
     return seqNum;
   }
 
@@ -264,9 +269,9 @@ export class FixConnection {
         try {
           bytes = encodeMessage(fields);
         } catch (error) {
-          // A value that cannot be encoded: nothing reaches the wire. The
-          // sequence number is used up, which the server sees as a gap and
-          // which a gap fill then closes.
+          // Not reachable for what `send()` and the client's constructor have
+          // checked. Should it happen all the same, nothing reaches the wire
+          // and the server will see a gap, so say so loudly.
           this.report(error as Error);
           return;
         }

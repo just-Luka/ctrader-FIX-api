@@ -14,19 +14,28 @@ export function formatChecksum(sum: number): string {
   return String(sum).padStart(3, '0');
 }
 
-function checkValue(tag: number, value: string, isData: boolean): void {
-  if (typeof value !== 'string' || value.length === 0) {
-    throw new FixParseError(`Tag ${tag} has no value`);
-  }
+/**
+ * Why a value cannot be written as a FIX field, or undefined when it can. A
+ * value is written as ISO 8859-1 bytes, one per character, so it may hold any
+ * character from U+0000 to U+00FF except the field delimiter U+0001, and it
+ * may not be empty. Only a data field, whose length is announced by the field
+ * before it, may hold the delimiter (`allowDelimiter`). The text never quotes
+ * the value.
+ */
+export function unencodableReason(value: unknown, allowDelimiter = false): string | undefined {
+  if (typeof value !== 'string') return 'is not a string';
+  if (value.length === 0) return 'has no value';
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
-    if (code > 0xff) {
-      throw new FixParseError(`Tag ${tag} contains a character outside ISO 8859-1`);
-    }
-    if (code === SOH && !isData) {
-      throw new FixParseError(`Tag ${tag} contains the field delimiter`);
-    }
+    if (code > 0xff) return 'contains a character outside ISO 8859-1';
+    if (code === SOH && !allowDelimiter) return 'contains the field delimiter';
   }
+  return undefined;
+}
+
+function checkValue(tag: number, value: string, isData: boolean): void {
+  const reason = unencodableReason(value, isData);
+  if (reason !== undefined) throw new FixParseError(`Tag ${tag} ${reason}`);
 }
 
 /**
