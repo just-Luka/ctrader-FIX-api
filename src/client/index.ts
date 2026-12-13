@@ -12,7 +12,7 @@ export type {
   ReplaceOrderParams,
 } from './trade-client.js';
 export type { CloseInfo, CloseReason } from './connection.js';
-export { FixOrderRejectedError } from './errors.js';
+export { FixOrderEndedError, FixOrderRejectedError } from './errors.js';
 export {
   parseExecutionReport,
   parseSecurityList,
@@ -29,6 +29,7 @@ export type {
   SymbolInfo,
   ExecutionReport,
   ExecutionReportBase,
+  ExecutionReportFields,
   OrderNewReport,
   OrderTradeReport,
   OrderCanceledReport,

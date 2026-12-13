@@ -3,6 +3,9 @@ import { inspect } from 'node:util';
 import {
   CTraderFixError,
   FixBusinessRejectError,
+  FixOrderEndedError,
+  FixOrderRejectedError,
+  FixOutcomeUnknownError,
   FixParseError,
   FixSessionRejectError,
   FixTimeoutError,
@@ -297,5 +300,112 @@ describe('an answer made of several messages', () => {
     const error = await trade.positions().then(() => undefined, (reason: unknown) => reason);
     expect(error).toBeInstanceOf(FixTimeoutError);
     expect((error as FixTimeoutError).partial).toBeUndefined();
+  });
+});
+
+describe('what settles an order request', () => {
+  const report = (request: import('../src/index.js').FixMessage, execType: string, ordStatus: string): Array<[number, string]> => [
+    [11, request.get(11)!],
+    [37, '501'],
+    [39, ordStatus],
+    [150, execType],
+  ];
+
+  it.each([
+    ['CANCELED', '4'],
+    ['EXPIRED', 'C'],
+  ])('a new order whose first report is %s is rejected with that report', async (execType, code) => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'D') s.send('8', [...report(message, code, code), [58, 'No liquidity']]);
+    });
+    trade = await tradeClientFor(server);
+    const seen = watch(trade);
+    const error = await trade.marketOrder({ ...ORDER, clOrdId: 'mine-1' }).then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixOrderEndedError);
+    const ended = error as FixOrderEndedError;
+    expect(ended.report.execType).toBe(execType);
+    expect(ended.clOrdId).toBe('mine-1');
+    expect(ended.orderId).toBe('501');
+    expect(ended.text).toBe('No liquidity');
+    expect(ended.message).toContain(execType === 'CANCELED' ? 'cancelled' : 'expired');
+    expect(seen.reports.map(item => item.execType)).toEqual([execType]);
+    expect(seen.errors).toEqual([]);
+  });
+
+  it('a new order is settled by a fill when no acceptance came first', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'D') s.send('8', [...report(message, 'F', '2'), [32, '1000'], [31, '1.1']]);
+    });
+    trade = await tradeClientFor(server);
+    expect((await trade.marketOrder(ORDER)).execType).toBe('TRADE');
+  });
+
+  it('a report with an ExecType nobody documented settles nothing: the outcome stays unknown', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'D') s.send('8', report(message, 'Z', '0'));
+    });
+    trade = await tradeClientFor(server, { requestTimeoutMs: 250 });
+    const seen = watch(trade);
+    const error = await trade.marketOrder(ORDER).then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixOutcomeUnknownError);
+    expect(seen.reports.map(item => item.execType)).toEqual(['UNKNOWN']);
+  });
+
+  it('a cancel is settled by the CANCELED report and by no other', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType !== 'F') return;
+      // A fill that carries the id of the cancel request is not a cancel.
+      s.send('8', report(message, 'F', '1'));
+      if (message.get(41) === 'gets-cancelled') setTimeout(() => s.send('8', report(message, '4', '4')), 60);
+    });
+    trade = await tradeClientFor(server, { requestTimeoutMs: 300 });
+    const seen = watch(trade);
+
+    const cancelled = await trade.cancelOrder({ origClOrdId: 'gets-cancelled' });
+    expect(cancelled.execType).toBe('CANCELED');
+    expect(seen.reports.map(item => item.execType)).toEqual(['TRADE', 'CANCELED']);
+
+    const error = await trade.cancelOrder({ origClOrdId: 'gets-filled' }).then(found => found, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixOutcomeUnknownError);
+  });
+
+  it('a replace is settled by the REPLACED report and by no other', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType !== 'G') return;
+      s.send('8', report(message, '0', '0'));
+      if (message.get(41) === 'gets-replaced') setTimeout(() => s.send('8', report(message, '5', '0')), 60);
+    });
+    trade = await tradeClientFor(server, { requestTimeoutMs: 300 });
+
+    const replaced = await trade.replaceOrder({ origClOrdId: 'gets-replaced', quantity: '2000', price: '1.1' });
+    expect(replaced.execType).toBe('REPLACED');
+
+    const error = await trade
+      .replaceOrder({ origClOrdId: 'never-replaced', quantity: '2000', price: '1.1' })
+      .then(found => found, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixOutcomeUnknownError);
+  });
+
+  it('a cancel or replace that the server refuses in an Execution Report is rejected', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'F' || message.msgType === 'G') s.send('8', [...report(message, '8', '8'), [58, 'ORDER_NOT_FOUND']]);
+    });
+    trade = await tradeClientFor(server);
+    await expect(trade.cancelOrder({ origClOrdId: 'x' })).rejects.toBeInstanceOf(FixOrderRejectedError);
+    await expect(trade.replaceOrder({ origClOrdId: 'x', quantity: '1' })).rejects.toBeInstanceOf(FixOrderRejectedError);
+  });
+
+  it('a rejection without an OrderID is still a rejection', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'D') s.send('8', [[11, message.get(11)!], [39, '8'], [150, '8'], [58, 'NOT_ENOUGH_MONEY']]);
+    });
+    trade = await tradeClientFor(server);
+    const seen = watch(trade);
+    const error = await trade.marketOrder(ORDER).then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixOrderRejectedError);
+    expect((error as FixOrderRejectedError).text).toBe('NOT_ENOUGH_MONEY');
+    expect((error as FixOrderRejectedError).orderId).toBeUndefined();
+    expect(seen.errors).toEqual([]);
+    expect(seen.reports).toHaveLength(1);
   });
 });

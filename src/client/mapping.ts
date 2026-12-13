@@ -6,6 +6,8 @@ import type {
   DepthEntry,
   ExecutionReport,
   ExecutionReportBase,
+  ExecutionReportFields,
+  OrderRejectedReport,
   OrderStatus,
   OrderType,
   Position,
@@ -56,38 +58,43 @@ function put<T extends object, K extends keyof T>(target: T, key: K, value: T[K]
 export function parseExecutionReport(message: FixMessage, possDup = false): ExecutionReport {
   const rawExecType = message.require(Tag.ExecType);
   const rawOrdStatus = message.require(Tag.OrdStatus);
-  const base: ExecutionReportBase = {
-    orderId: message.require(Tag.OrderID),
-    rawOrdStatus,
-    possDup,
-    raw: message,
-  };
-  put(base, 'clOrdId', message.get(Tag.ClOrdID));
-  put(base, 'origClOrdId', message.get(Tag.OrigClOrdID));
-  put(base, 'ordStatus', ORDER_STATUS[rawOrdStatus]);
+  const fields: ExecutionReportFields = { rawOrdStatus, possDup, raw: message };
+  put(fields, 'clOrdId', message.get(Tag.ClOrdID));
+  put(fields, 'origClOrdId', message.get(Tag.OrigClOrdID));
+  put(fields, 'ordStatus', ORDER_STATUS[rawOrdStatus]);
   const symbol = message.get(Tag.Symbol);
-  if (symbol !== undefined) base.symbolId = symbolIdOf(symbol);
-  put(base, 'side', SIDE[message.get(Tag.Side) ?? '']);
-  put(base, 'orderQty', decimal(message, Tag.OrderQty));
-  put(base, 'leavesQty', decimal(message, Tag.LeavesQty));
-  put(base, 'cumQty', decimal(message, Tag.CumQty));
-  put(base, 'avgPx', decimal(message, Tag.AvgPx));
-  put(base, 'ordType', ORDER_TYPE[message.get(Tag.OrdType) ?? '']);
-  put(base, 'price', decimal(message, Tag.Price));
-  put(base, 'stopPrice', decimal(message, Tag.StopPx));
-  put(base, 'timeInForce', TIME_IN_FORCE[message.get(Tag.TimeInForce) ?? '']);
-  put(base, 'expireTime', message.get(Tag.ExpireTime));
-  put(base, 'transactTime', message.get(Tag.TransactTime));
-  put(base, 'text', message.get(Tag.Text));
-  put(base, 'positionId', message.get(Tag.PosMaintRptID));
-  put(base, 'label', message.get(Tag.Designation));
-  put(base, 'absoluteTp', decimal(message, Tag.AbsoluteTP));
-  put(base, 'relativeTp', decimal(message, Tag.RelativeTP));
-  put(base, 'absoluteSl', decimal(message, Tag.AbsoluteSL));
-  put(base, 'relativeSl', decimal(message, Tag.RelativeSL));
-  put(base, 'trailingSl', message.getBool(Tag.TrailingSL));
-  put(base, 'triggerMethodSl', message.get(Tag.TriggerMethodSL));
-  put(base, 'guaranteedSl', message.getBool(Tag.GuaranteedSL));
+  if (symbol !== undefined) fields.symbolId = symbolIdOf(symbol);
+  put(fields, 'side', SIDE[message.get(Tag.Side) ?? '']);
+  put(fields, 'orderQty', decimal(message, Tag.OrderQty));
+  put(fields, 'leavesQty', decimal(message, Tag.LeavesQty));
+  put(fields, 'cumQty', decimal(message, Tag.CumQty));
+  put(fields, 'avgPx', decimal(message, Tag.AvgPx));
+  put(fields, 'ordType', ORDER_TYPE[message.get(Tag.OrdType) ?? '']);
+  put(fields, 'price', decimal(message, Tag.Price));
+  put(fields, 'stopPrice', decimal(message, Tag.StopPx));
+  put(fields, 'timeInForce', TIME_IN_FORCE[message.get(Tag.TimeInForce) ?? '']);
+  put(fields, 'expireTime', message.get(Tag.ExpireTime));
+  put(fields, 'transactTime', message.get(Tag.TransactTime));
+  put(fields, 'text', message.get(Tag.Text));
+  put(fields, 'positionId', message.get(Tag.PosMaintRptID));
+  put(fields, 'label', message.get(Tag.Designation));
+  put(fields, 'absoluteTp', decimal(message, Tag.AbsoluteTP));
+  put(fields, 'relativeTp', decimal(message, Tag.RelativeTP));
+  put(fields, 'absoluteSl', decimal(message, Tag.AbsoluteSL));
+  put(fields, 'relativeSl', decimal(message, Tag.RelativeSL));
+  put(fields, 'trailingSl', message.getBool(Tag.TrailingSL));
+  put(fields, 'triggerMethodSl', message.get(Tag.TriggerMethodSL));
+  put(fields, 'guaranteedSl', message.getBool(Tag.GuaranteedSL));
+
+  if (rawExecType === '8') {
+    // A refused order may never have been given an id, so OrderID (37) is not
+    // asked of a rejection. Dropping the report would hide the refusal.
+    const report: OrderRejectedReport = { ...fields, execType: 'REJECTED' };
+    put(report, 'orderId', message.get(Tag.OrderID));
+    put(report, 'ordRejReason', message.get(Tag.OrdRejReason));
+    return report;
+  }
+  const base: ExecutionReportBase = { ...fields, orderId: message.require(Tag.OrderID) };
 
   switch (rawExecType) {
     case '0':
@@ -98,11 +105,6 @@ export function parseExecutionReport(message: FixMessage, possDup = false): Exec
       return { ...base, execType: 'REPLACED' };
     case 'C':
       return { ...base, execType: 'EXPIRED' };
-    case '8': {
-      const report: ExecutionReport = { ...base, execType: 'REJECTED' };
-      put(report, 'ordRejReason', message.get(Tag.OrdRejReason));
-      return report;
-    }
     case 'F': {
       const report: ExecutionReport = { ...base, execType: 'TRADE' };
       put(report, 'lastQty', decimal(message, Tag.LastQty));

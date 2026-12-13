@@ -4,7 +4,7 @@ import { MsgType, Tag } from '../codec/tags.js';
 import { formatUtcTimestamp } from '../codec/time.js';
 import { CTraderFixError, FixOrderCancelRejectError, FixRequestFailedError } from '../errors.js';
 import { FixClient, checkFixText, settleCollected, type ClientOptions, type Collected } from './client.js';
-import { FixOrderRejectedError } from './errors.js';
+import { FixOrderEndedError, FixOrderRejectedError } from './errors.js';
 import { parseExecutionReport, parsePositionReport, symbolIdOf } from './mapping.js';
 import type { ExecutionReport, OrderType, Position, Side } from './types.js';
 
@@ -125,14 +125,28 @@ function checkId(name: string, value: string): string {
  * await trade.close();
  * ```
  *
- * Order methods resolve with the first Execution Report that answers the
- * request, normally `NEW`. Later reports, such as the fill of a market order,
- * arrive through `onExecution`. They reject with:
+ * An order method resolves with the Execution Report that answers its
+ * request, and with no other report:
+ *
+ * | Method                                    | Resolves on        |
+ * |-------------------------------------------|--------------------|
+ * | `marketOrder`, `limitOrder`, `stopOrder`  | `NEW` or `TRADE`   |
+ * | `cancelOrder`                             | `CANCELED`         |
+ * | `replaceOrder`                            | `REPLACED`         |
+ * | `orderStatus`                             | the first report   |
+ *
+ * Every report, whether it settles a request or not, reaches `onExecution`;
+ * that is where the fill of a market order arrives. A report that names the
+ * request but says something else, such as one with an ExecType the
+ * documentation does not list (`UNKNOWN`), settles nothing. The methods
+ * reject with:
  *
  * - `FixOrderRejectedError`, `FixBusinessRejectError` or
  *   `FixOrderCancelRejectError` when the server refused the request;
- * - `FixOutcomeUnknownError` when no answer was seen. The request may have
- *   been executed. This client never sends it again by itself.
+ * - `FixOrderEndedError` when the first answer to a new order says that it
+ *   was cancelled or has expired;
+ * - `FixOutcomeUnknownError` when no such answer was seen. The request may
+ *   have been executed. This client never sends it again by itself.
  * - `FixConnectionError` when the session was not logged on, so that nothing
  *   was sent.
  */
@@ -389,20 +403,42 @@ export class TradeClient extends FixClient {
     } else if (report.clOrdId !== undefined) {
       const key = `ord:${report.clOrdId}`;
       const pending = this.pendingRequest(key);
-      if (pending === undefined) {
-        // Nobody is waiting for this one.
-      } else if (pending.data === 'status' && report.possDup && report.execType !== 'ORDER_STATUS') {
-        // A report from the past, sent again after a gap, says what the order
-        // was, not what it is: it does not answer a status request.
-      } else {
-        if (report.execType === 'REJECTED' && pending.data !== 'status') {
-          this.rejectPending(key, new FixOrderRejectedError(report));
-        } else {
-          this.resolvePending(key, report);
-        }
-      }
+      if (pending !== undefined) this.settleOrderRequest(key, pending.data as OrderRequestKind, report);
     }
     for (const handler of [...this.executionHandlers]) this.safely(() => handler(report));
+  }
+
+  /**
+   * Settles the request an Execution Report answers, if it does answer it.
+   * A report that says something else about the same id settles nothing, so
+   * that a caller is never told "done" by a report that does not say so. Such
+   * a request ends, when nothing better arrives, as outcome unknown.
+   */
+  private settleOrderRequest(key: string, kind: OrderRequestKind, report: ExecutionReport): void {
+    if (kind === 'status') {
+      // A report from the past, sent again after a gap, says what the order
+      // was, not what it is: it does not answer a status request.
+      if (!report.possDup || report.execType === 'ORDER_STATUS') this.resolvePending(key, report);
+      return;
+    }
+    if (report.execType === 'REJECTED') {
+      this.rejectPending(key, new FixOrderRejectedError(report));
+      return;
+    }
+    switch (kind) {
+      case 'new':
+        if (report.execType === 'NEW' || report.execType === 'TRADE') this.resolvePending(key, report);
+        else if (report.execType === 'CANCELED' || report.execType === 'EXPIRED') {
+          this.rejectPending(key, new FixOrderEndedError(report));
+        }
+        return;
+      case 'cancel':
+        if (report.execType === 'CANCELED') this.resolvePending(key, report);
+        return;
+      case 'replace':
+        if (report.execType === 'REPLACED') this.resolvePending(key, report);
+        return;
+    }
   }
 
   private handleCancelReject(message: FixMessage): void {

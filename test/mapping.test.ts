@@ -125,6 +125,16 @@ describe('parseExecutionReport on other inputs', () => {
     expect(report.rawOrdStatus).toBe('Z');
   });
 
+  it('maps a rejection that names no OrderID, which only a rejection may leave out', () => {
+    const report = parseExecutionReport(new FixMessage([[35, '8'], [11, 'x'], [39, '8'], [150, '8'], [58, 'NOT_ENOUGH_MONEY']]));
+    expect(report).toMatchObject({ execType: 'REJECTED', clOrdId: 'x', text: 'NOT_ENOUGH_MONEY' });
+    expect(report.orderId).toBeUndefined();
+    expect('orderId' in report).toBe(false);
+    for (const execType of ['0', '4', '5', 'C', 'F', 'I', 'Z']) {
+      expect(() => parseExecutionReport(new FixMessage([[35, '8'], [39, '0'], [150, execType]]))).toThrow(FixFieldError);
+    }
+  });
+
   it('passes the possible-duplicate mark on', () => {
     expect(parseExecutionReport(new FixMessage(base), true).possDup).toBe(true);
   });

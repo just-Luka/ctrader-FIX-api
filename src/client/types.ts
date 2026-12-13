@@ -38,10 +38,8 @@ export interface SymbolInfo {
   digits: number;
 }
 
-/** Fields every Execution Report (35=8) may carry. */
-export interface ExecutionReportBase {
-  /** OrderID (37): the server's id of the order. */
-  orderId: string;
+/** Fields every Execution Report (35=8) may carry, OrderID aside. */
+export interface ExecutionReportFields {
   /** ClOrdID (11): the id the client gave the request this report answers. */
   clOrdId?: string;
   /** OrigClOrdID (41): on a cancel or replace, the id of the order it was aimed at. */
@@ -100,6 +98,12 @@ export interface ExecutionReportBase {
   raw: FixMessage;
 }
 
+/** An Execution Report about an order the server holds, and so names. */
+export interface ExecutionReportBase extends ExecutionReportFields {
+  /** OrderID (37): the server's id of the order. */
+  orderId: string;
+}
+
 /** ExecType `0`: the order was accepted. A market order is filled by a later `TRADE` report. */
 export interface OrderNewReport extends ExecutionReportBase {
   execType: 'NEW';
@@ -125,8 +129,10 @@ export interface OrderReplacedReport extends ExecutionReportBase {
 }
 
 /** ExecType `8`: the order was refused. `text` says why. */
-export interface OrderRejectedReport extends ExecutionReportBase {
+export interface OrderRejectedReport extends ExecutionReportFields {
   execType: 'REJECTED';
+  /** OrderID (37). The only report that is read without one: a refused order may never have been given an id. */
+  orderId?: string;
   /** OrdRejReason (103), as sent. */
   ordRejReason?: string;
 }
