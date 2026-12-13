@@ -53,8 +53,42 @@ export interface SessionState {
    * An open gap in what we received: we asked for a resend from `from` and
    * have seen sequence numbers up to `highestSeen`.
    */
-  readonly gap: { readonly from: number; readonly highestSeen: number; readonly requestedAt: number } | null;
+  readonly gap: {
+    readonly from: number;
+    readonly highestSeen: number;
+    readonly requestedAt: number;
+    /**
+     * Messages that arrived ahead of sequence and were not passed on, because
+     * the resend is expected to bring them again. At most
+     * `MAX_DISCARDED_LISTED` are listed.
+     */
+    readonly discarded: readonly DiscardedMessage[];
+    /** True when more were held back than `discarded` lists. */
+    readonly discardedMore: boolean;
+  } | null;
 }
+
+/** A message that arrived ahead of sequence and was not passed on. */
+export interface DiscardedMessage {
+  readonly seqNum: number;
+  /** MsgType (35), or `?` when it could not be read. */
+  readonly msgType: string;
+}
+
+/** How many held-back messages a gap lists by number. */
+export const MAX_DISCARDED_LISTED = 100;
+
+/**
+ * Message types that are not listed as held back: they are answered when they
+ * arrive (TestRequest, ResendRequest) or leave nothing to do later (Heartbeat,
+ * SequenceReset).
+ */
+const NOT_LISTED: ReadonlySet<string> = new Set([
+  MsgType.Heartbeat,
+  MsgType.TestRequest,
+  MsgType.ResendRequest,
+  MsgType.SequenceReset,
+]);
 
 export type DisconnectReason =
   /** The server answered Logon with Logout; `text` is its Text (58). */
@@ -132,6 +166,27 @@ export type SessionAction =
    * gap fill instead: nothing in that range is sent a second time.
    */
   | { type: 'outbound-gap-fill'; beginSeqNo: number; endSeqNo: number }
+  /**
+   * The server asked for messages from `beginSeqNo` on, but the next number
+   * this side will use is `nextOutSeq`: there is nothing to send again, and
+   * the two sides disagree about what was sent. Nothing was answered.
+   */
+  | { type: 'resend-request-ignored'; beginSeqNo: number; nextOutSeq: number }
+  /**
+   * The messages numbered `beginSeqNo..endSeqNo` will never be delivered.
+   * `not-resent`: the server moved past them with a SequenceReset.
+   * `session-ended`: the session ended while a resend was still awaited.
+   * `discarded` lists those of them that did arrive, ahead of sequence, and
+   * were held back for the resend.
+   */
+  | {
+      type: 'inbound-skipped';
+      why: 'not-resent' | 'session-ended';
+      beginSeqNo: number;
+      endSeqNo: number;
+      discarded: DiscardedMessage[];
+      discardedMore: boolean;
+    }
   /** Close the socket. The session is over. */
   | { type: 'disconnect'; reason: DisconnectReason; text?: string }
   /** A `send` input came while the session was not active; nothing was sent. */
@@ -199,19 +254,42 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
     s.status = status;
     s.statusSince = now;
   };
+  /** The session is ending with a resend still awaited: what was held back for it is lost. */
+  const abandonGap = (): void => {
+    if (s.gap === null) return;
+    actions.push({
+      type: 'inbound-skipped',
+      why: 'session-ended',
+      beginSeqNo: s.nextInSeq,
+      endSeqNo: s.gap.highestSeen,
+      discarded: [...s.gap.discarded],
+      discardedMore: s.gap.discardedMore,
+    });
+    s.gap = null;
+  };
   const disconnect = (reason: DisconnectReason, text?: string): void => {
     setStatus('disconnected');
     s.testRequest = null;
-    s.gap = null;
+    abandonGap();
     actions.push(text === undefined ? { type: 'disconnect', reason } : { type: 'disconnect', reason, text });
   };
+  /** Call whenever `nextInSeq` has moved: drops what has been delivered since, and the gap once it is filled. */
   const closeGapIfFilled = (): void => {
-    if (s.gap !== null && s.nextInSeq > s.gap.highestSeen) s.gap = null;
+    if (s.gap === null) return;
+    if (s.nextInSeq > s.gap.highestSeen) {
+      s.gap = null;
+    } else if (s.gap.discarded.some(entry => entry.seqNum < s.nextInSeq)) {
+      s.gap = { ...s.gap, discarded: s.gap.discarded.filter(entry => entry.seqNum >= s.nextInSeq) };
+    }
   };
-  /** A message arrived ahead of sequence: ask once for everything from the expected number on. */
-  const openGap = (seqNum: number): void => {
+  /**
+   * A message arrived ahead of sequence: ask once for everything from the
+   * expected number on. `heldBack` is the type of that message when it is
+   * dropped in the expectation that the resend brings it again.
+   */
+  const openGap = (seqNum: number, heldBack?: string): void => {
     if (s.gap === null) {
-      s.gap = { from: s.nextInSeq, highestSeen: seqNum, requestedAt: now };
+      s.gap = { from: s.nextInSeq, highestSeen: seqNum, requestedAt: now, discarded: [], discardedMore: false };
       // EndSeqNo 0 means "everything after BeginSeqNo" in FIX 4.4.
       send(MsgType.ResendRequest, [
         [Tag.BeginSeqNo, String(s.nextInSeq)],
@@ -220,6 +298,31 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
     } else if (seqNum > s.gap.highestSeen) {
       s.gap = { ...s.gap, highestSeen: seqNum };
     }
+    if (heldBack === undefined || NOT_LISTED.has(heldBack)) return;
+    if (s.gap.discarded.some(entry => entry.seqNum === seqNum)) return;
+    s.gap =
+      s.gap.discarded.length >= MAX_DISCARDED_LISTED
+        ? { ...s.gap, discardedMore: true }
+        : { ...s.gap, discarded: [...s.gap.discarded, { seqNum, msgType: heldBack }] };
+  };
+  /**
+   * The server moved the expected number to `newSeqNo` with a SequenceReset:
+   * what lies before it will not come (again).
+   */
+  const skipTo = (newSeqNo: number): void => {
+    const gap = s.gap;
+    actions.push({
+      type: 'inbound-skipped',
+      why: 'not-resent',
+      beginSeqNo: s.nextInSeq,
+      endSeqNo: newSeqNo - 1,
+      discarded: gap === null ? [] : gap.discarded.filter(entry => entry.seqNum < newSeqNo),
+      // The part of the list that was cut lies at its end, so it is behind
+      // the new number only when the whole gap is.
+      discardedMore: gap !== null && gap.discardedMore && newSeqNo > gap.highestSeen,
+    });
+    s.nextInSeq = newSeqNo;
+    closeGapIfFilled();
   };
   /** The server wants messages again. Orders are never sent twice: fill the range with a gap fill. */
   const answerResendRequest = (message: FixMessage): void => {
@@ -235,14 +338,25 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
       return;
     }
     if (begin >= s.nextOutSeq) {
-      actions.push({
-        type: 'warning',
-        text: `ResendRequest from ${begin} ignored: the next sequence number to send is ${s.nextOutSeq}`,
-      });
+      actions.push({ type: 'resend-request-ignored', beginSeqNo: begin, nextOutSeq: s.nextOutSeq });
+      return;
+    }
+    // EndSeqNo (16): 0, or a number not sent yet, means "up to the last one".
+    const end = safeInt(message, Tag.EndSeqNo);
+    const last = end === undefined || end === 0 || end >= s.nextOutSeq ? s.nextOutSeq - 1 : end;
+    if (last < begin) {
+      send(MsgType.Reject, [
+        [Tag.RefSeqNum, String(message.seqNum ?? 0)],
+        [Tag.Text, `EndSeqNo ${last} lies before BeginSeqNo ${begin}`],
+        [Tag.RefTagID, String(Tag.EndSeqNo)],
+        [Tag.RefMsgType, MsgType.ResendRequest],
+        [Tag.SessionRejectReason, '5'],
+      ]);
       return;
     }
     // A gap fill carries the sequence number of the first message it replaces
-    // and does not use up a new one.
+    // and does not use up a new one. It covers the range that was asked for
+    // and no more: what lies after it is not declared "not sent again".
     s.lastSentAt = now;
     actions.push({
       type: 'send',
@@ -252,11 +366,11 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
         possDup: true,
         body: [
           [Tag.GapFillFlag, 'Y'],
-          [Tag.NewSeqNo, String(s.nextOutSeq)],
+          [Tag.NewSeqNo, String(last + 1)],
         ],
       },
     });
-    actions.push({ type: 'outbound-gap-fill', beginSeqNo: begin, endSeqNo: s.nextOutSeq - 1 });
+    actions.push({ type: 'outbound-gap-fill', beginSeqNo: begin, endSeqNo: last });
   };
   const handleLogout = (message: FixMessage): void => {
     const text = message.get(Tag.Text);
@@ -312,7 +426,7 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
     case 'disconnected': {
       setStatus('disconnected');
       s.testRequest = null;
-      s.gap = null;
+      abandonGap();
       break;
     }
 
@@ -339,7 +453,7 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
         break;
       }
       if (seqNum > s.nextInSeq) {
-        openGap(seqNum);
+        openGap(seqNum, input.msgType ?? '?');
         break;
       }
       if (seqNum < s.nextInSeq) {
@@ -405,7 +519,10 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
       const msgType = message.msgType;
       const seqNum = message.seqNum;
       if (message.get(Tag.BeginString) !== BEGIN_STRING || seqNum === undefined || msgType === '') {
-        send(MsgType.Logout, [[Tag.Text, 'Invalid BeginString, MsgType or MsgSeqNum']]);
+        // A Logout from this side never carries Text (58): the Rules of
+        // Engagement list it as "Used only for cTrader-to-client messages".
+        // The reason goes to the application with the disconnect instead.
+        send(MsgType.Logout, []);
         disconnect('invalid-message', 'A message without a valid BeginString, MsgType or MsgSeqNum was received');
         break;
       }
@@ -420,7 +537,7 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
             [Tag.RefMsgType, msgType],
             [Tag.SessionRejectReason, '9'],
           ]);
-          send(MsgType.Logout, [[Tag.Text, 'CompID problem']]);
+          send(MsgType.Logout, []);
         }
         disconnect(
           'compid-mismatch',
@@ -460,9 +577,7 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
           break;
         }
         if (seqNum < s.nextInSeq && !possDup) {
-          send(MsgType.Logout, [
-            [Tag.Text, `MsgSeqNum too low, expecting ${s.nextInSeq} but received ${seqNum}`],
-          ]);
+          send(MsgType.Logout, []);
           disconnect('sequence-too-low', `Logon carried MsgSeqNum ${seqNum}; expected ${s.nextInSeq}`);
           break;
         }
@@ -501,8 +616,7 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
         if (!gapFill) {
           // Reset mode: MsgSeqNum of this message is ignored.
           if (newSeqNo > s.nextInSeq) {
-            s.nextInSeq = newSeqNo;
-            closeGapIfFilled();
+            skipTo(newSeqNo);
           } else if (newSeqNo < s.nextInSeq) {
             rejectLowering();
           }
@@ -515,9 +629,7 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
         }
         if (seqNum < s.nextInSeq) {
           if (!possDup) {
-            send(MsgType.Logout, [
-              [Tag.Text, `MsgSeqNum too low, expecting ${s.nextInSeq} but received ${seqNum}`],
-            ]);
+            send(MsgType.Logout, []);
             disconnect('sequence-too-low', `Received MsgSeqNum ${seqNum}; expected ${s.nextInSeq}`);
           }
           break;
@@ -525,10 +637,10 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
         if (newSeqNo <= seqNum) {
           s.nextInSeq = seqNum + 1;
           rejectLowering();
+          closeGapIfFilled();
         } else {
-          s.nextInSeq = newSeqNo;
+          skipTo(newSeqNo);
         }
-        closeGapIfFilled();
         break;
       }
 
@@ -539,7 +651,13 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
         }
         // A ResendRequest is answered even when it arrives ahead of sequence.
         if (msgType === MsgType.ResendRequest) answerResendRequest(message);
-        openGap(seqNum);
+        // So is a TestRequest: administrative messages are not sent again, so
+        // waiting for the gap to be filled would leave it unanswered for good.
+        if (msgType === MsgType.TestRequest) {
+          const id = message.get(Tag.TestReqID);
+          send(MsgType.Heartbeat, id === undefined ? [] : [[Tag.TestReqID, id]]);
+        }
+        openGap(seqNum, msgType);
         break;
       }
 
@@ -548,9 +666,7 @@ export function step(config: SessionConfig, state: SessionState, input: SessionI
           actions.push({ type: 'warning', text: `Duplicate of message ${seqNum} ignored` });
           break;
         }
-        send(MsgType.Logout, [
-          [Tag.Text, `MsgSeqNum too low, expecting ${s.nextInSeq} but received ${seqNum}`],
-        ]);
+        send(MsgType.Logout, []);
         disconnect('sequence-too-low', `Received MsgSeqNum ${seqNum}; expected ${s.nextInSeq}`);
         break;
       }

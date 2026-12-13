@@ -7,6 +7,7 @@ import { FrameSplitter } from '../codec/splitter.js';
 import {
   CTraderFixError,
   FixConnectionError,
+  FixInboundGapError,
   FixLogonError,
   FixParseError,
   FixSessionRejectError,
@@ -300,6 +301,18 @@ export class FixConnection {
       case 'outbound-gap-fill':
         this.guard(() => this.handlers.onGapFill(action.beginSeqNo, action.endSeqNo));
         return;
+      case 'inbound-skipped':
+        this.debug(`! messages ${action.beginSeqNo} to ${action.endSeqNo} from the server are lost (${action.why})`);
+        this.report(new FixInboundGapError(action));
+        return;
+      case 'resend-request-ignored': {
+        const text =
+          `The server asked for messages from number ${action.beginSeqNo} on to be sent again, but the next number ` +
+          `this client will use is ${action.nextOutSeq}: the two sides disagree about what was sent. Nothing was answered.`;
+        this.debug(`! ${text}`);
+        this.report(new CTraderFixError(text));
+        return;
+      }
       case 'disconnect':
         this.endSession(action.reason, action.text);
         return;

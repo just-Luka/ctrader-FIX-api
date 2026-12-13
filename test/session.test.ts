@@ -14,6 +14,7 @@ import {
   type SessionInput,
   type SessionState,
   type SessionStatus,
+  type SessionStep,
 } from '../src/session/index.js';
 
 const CONFIG: SessionConfig = {
@@ -116,7 +117,7 @@ describe('session state machine: every state against every input', () => {
     ['active', 'Test Request', { type: 'message', now: T0, message: inbound('1', 2, [[112, 'ping']]) }, 'active', ['send 0']],
     ['active', 'Resend Request', { type: 'message', now: T0, message: inbound('2', 2, [[7, '1'], [16, '0']]) }, 'active', ['send 4', 'outbound-gap-fill']],
     ['active', 'Reject', { type: 'message', now: T0, message: inbound('3', 2, [[45, '1'], [58, 'bad']]) }, 'active', ['session-reject']],
-    ['active', 'Sequence Reset', { type: 'message', now: T0, message: inbound('4', 2, [[36, '9']]) }, 'active', []],
+    ['active', 'Sequence Reset', { type: 'message', now: T0, message: inbound('4', 2, [[36, '9']]) }, 'active', ['inbound-skipped']],
     ['active', 'Logout', { type: 'message', now: T0, message: inbound('5', 2) }, 'disconnected', ['send 5', 'disconnect server-logout']],
     ['active', 'Logon', { type: 'message', now: T0, message: inbound('A', 2) }, 'active', ['warning']],
     ['active', 'Execution Report', { type: 'message', now: T0, message: inbound('8', 2) }, 'active', ['deliver']],
@@ -142,7 +143,7 @@ describe('session state machine: every state against every input', () => {
   it('never changes the state it was given', () => {
     for (const [status, , input] of rows) {
       const before = stateIn(status);
-      const frozen = Object.freeze({ ...before, testRequest: before.testRequest && Object.freeze({ ...before.testRequest }), gap: before.gap && Object.freeze({ ...before.gap }) });
+      const frozen = Object.freeze({ ...before, testRequest: before.testRequest && Object.freeze({ ...before.testRequest }), gap: before.gap && Object.freeze({ ...before.gap, discarded: Object.freeze([...before.gap.discarded]) }) });
       const copy = JSON.stringify(frozen);
       step(CONFIG, frozen, input);
       expect(JSON.stringify(frozen)).toBe(copy);
@@ -250,7 +251,7 @@ describe('a gap in what we receive', () => {
     expect(sent(gapped.actions)).toEqual([{ msgType: '2', seqNum: 2, body: [[7, '2'], [16, '0']] }]);
     expect(summary(gapped.actions)).toEqual(['send 2']);
     expect(gapped.state.nextInSeq).toBe(2);
-    expect(gapped.state.gap).toEqual({ from: 2, highestSeen: 5, requestedAt: T0 });
+    expect(gapped.state.gap).toEqual({ from: 2, highestSeen: 5, requestedAt: T0, discarded: [{ seqNum: 5, msgType: '8' }], discardedMore: false });
   });
 
   it('does not ask again while the resend is on its way', () => {
@@ -272,12 +273,84 @@ describe('a gap in what we receive', () => {
     expect(state.gap).toBeNull();
     expect(state.nextInSeq).toBe(7);
     expect(sent(actions)).toEqual([]);
+    // Numbers 3 and 4 were replaced by the gap fill. Nothing that had arrived was among them.
+    expect(actions.filter(action => action.type === 'inbound-skipped')).toEqual([
+      { type: 'inbound-skipped', why: 'not-resent', beginSeqNo: 3, endSeqNo: 4, discarded: [], discardedMore: false },
+    ]);
+  });
+
+  it('says so when the server skips a message that had arrived and was held back', () => {
+    const dup: FixField[] = [[43, 'Y'], [122, '20260101-09:59:59.000']];
+    // Number 5 arrived ahead of sequence and was not passed on. The server
+    // answers the Resend Request with one gap fill over 2 to 5.
+    const { state, actions } = step(CONFIG, gapped.state, { type: 'message', now: T0 + 10, message: inbound('4', 2, [...dup, [123, 'Y'], [36, '6']]) });
+    expect(actions).toEqual([
+      { type: 'inbound-skipped', why: 'not-resent', beginSeqNo: 2, endSeqNo: 5, discarded: [{ seqNum: 5, msgType: '8' }], discardedMore: false },
+    ]);
+    expect(state.gap).toBeNull();
+    expect(state.nextInSeq).toBe(6);
+  });
+
+  it('forgets a held-back message once the server has sent it again', () => {
+    const dup: FixField[] = [[43, 'Y'], [122, '20260101-09:59:59.000']];
+    const { state, actions } = run(CONFIG, gapped.state, [
+      { type: 'message', now: T0 + 5, message: inbound('8', 6, [[11, 'six']]) },
+      { type: 'message', now: T0 + 10, message: inbound('4', 2, [...dup, [123, 'Y'], [36, '5']]) },
+      { type: 'message', now: T0 + 10, message: inbound('8', 5, [...dup, [11, 'five']]) },
+    ]);
+    expect(actions.filter(action => action.type === 'inbound-skipped')).toMatchObject([{ beginSeqNo: 2, endSeqNo: 4, discarded: [] }]);
+    expect(state.gap).toEqual({ from: 2, highestSeen: 6, requestedAt: T0, discarded: [{ seqNum: 6, msgType: '8' }], discardedMore: false });
+  });
+
+  it('lists what was held back, leaving out messages that need nothing done later', () => {
+    const { state } = run(CONFIG, gapped.state, [
+      { type: 'message', now: T0, message: inbound('0', 6) },
+      { type: 'message', now: T0, message: inbound('3', 7, [[45, '2']]) },
+      { type: 'message', now: T0, message: inbound('AP', 8) },
+      { type: 'message', now: T0, message: inbound('AP', 8) },
+      { type: 'undecodable', now: T0, seqNum: 9 },
+    ]);
+    expect(state.gap?.discarded).toEqual([
+      { seqNum: 5, msgType: '8' },
+      { seqNum: 7, msgType: '3' },
+      { seqNum: 8, msgType: 'AP' },
+      { seqNum: 9, msgType: '?' },
+    ]);
+  });
+
+  it('keeps the list of held-back messages short and says when it is cut', () => {
+    const inputs: SessionInput[] = [];
+    for (let seqNum = 6; seqNum < 206; seqNum += 1) inputs.push({ type: 'message', now: T0, message: inbound('W', seqNum) });
+    const { state } = run(CONFIG, gapped.state, inputs);
+    expect(state.gap?.discarded).toHaveLength(100);
+    expect(state.gap?.discardedMore).toBe(true);
+    expect(state.gap?.highestSeen).toBe(205);
   });
 
   it('gives up when the resend does not arrive in time', () => {
     expect(step(CONFIG, gapped.state, { type: 'tick', now: T0 + 29000 }).state.status).toBe('active');
     const late = step(CONFIG, gapped.state, { type: 'tick', now: T0 + 30000 });
-    expect(late.actions).toEqual([{ type: 'disconnect', reason: 'resend-timeout' }]);
+    expect(late.actions).toEqual([
+      { type: 'inbound-skipped', why: 'session-ended', beginSeqNo: 2, endSeqNo: 5, discarded: [{ seqNum: 5, msgType: '8' }], discardedMore: false },
+      { type: 'disconnect', reason: 'resend-timeout' },
+    ]);
+  });
+
+  it('says what was held back when the socket closes before the resend arrives', () => {
+    const { state, actions } = step(CONFIG, gapped.state, { type: 'disconnected', now: T0 + 50 });
+    expect(actions).toEqual([
+      { type: 'inbound-skipped', why: 'session-ended', beginSeqNo: 2, endSeqNo: 5, discarded: [{ seqNum: 5, msgType: '8' }], discardedMore: false },
+    ]);
+    expect(state.gap).toBeNull();
+  });
+
+  it('answers a Test Request that arrives ahead of sequence at once, since nobody sends one twice', () => {
+    const { state, actions } = step(CONFIG, stateIn('active'), { type: 'message', now: T0, message: inbound('1', 4, [[112, 'T1']]) });
+    expect(sent(actions)).toEqual([
+      { msgType: '0', seqNum: 2, body: [[112, 'T1']] },
+      { msgType: '2', seqNum: 3, body: [[7, '2'], [16, '0']] },
+    ]);
+    expect(state.gap?.discarded).toEqual([]);
   });
 
   it('is what a garbled frame leads to: the frame is skipped, the next message opens the gap', () => {
@@ -369,9 +442,10 @@ describe('a sequence number lower than expected', () => {
   it('without PossDupFlag ends the session with an explanation', () => {
     const { state, actions } = step(CONFIG, ahead, { type: 'message', now: T0, message: inbound('8', 2) });
     expect(sent(actions)).toEqual([
-      { msgType: '5', seqNum: 2, body: [[58, 'MsgSeqNum too low, expecting 4 but received 2']] },
+      // No Text (58): the documentation has it on the server's Logout only.
+      { msgType: '5', seqNum: 2, body: [] },
     ]);
-    expect(actions[1]).toMatchObject({ type: 'disconnect', reason: 'sequence-too-low' });
+    expect(actions[1]).toEqual({ type: 'disconnect', reason: 'sequence-too-low', text: 'Received MsgSeqNum 2; expected 4' });
     expect(state.status).toBe('disconnected');
   });
 
@@ -388,7 +462,7 @@ describe('Sequence Reset from the server', () => {
 
   it('gap fill in sequence moves the expected number forward', () => {
     const { state, actions } = step(CONFIG, active, { type: 'message', now: T0, message: inbound('4', 2, [[123, 'Y'], [36, '10']]) });
-    expect(actions).toEqual([]);
+    expect(actions).toEqual([{ type: 'inbound-skipped', why: 'not-resent', beginSeqNo: 2, endSeqNo: 9, discarded: [], discardedMore: false }]);
     expect(state.nextInSeq).toBe(10);
   });
 
@@ -409,12 +483,13 @@ describe('Sequence Reset from the server', () => {
   it('gap fill below the expected number needs PossDupFlag', () => {
     const later = step(CONFIG, active, { type: 'message', now: T0, message: inbound('0', 2) }).state;
     expect(summary(step(CONFIG, later, { type: 'message', now: T0, message: inbound('4', 2, [[123, 'Y'], [36, '9'], [43, 'Y']]) }).actions)).toEqual([]);
+    expect(step(CONFIG, later, { type: 'message', now: T0, message: inbound('4', 2, [[123, 'Y'], [36, '9'], [43, 'Y']]) }).state.nextInSeq).toBe(3);
     expect(summary(step(CONFIG, later, { type: 'message', now: T0, message: inbound('4', 2, [[123, 'Y'], [36, '9']]) }).actions)).toEqual(['send 5', 'disconnect sequence-too-low']);
   });
 
   it('reset mode sets the expected number whatever its own number is', () => {
     const { state, actions } = step(CONFIG, active, { type: 'message', now: T0, message: inbound('4', 77, [[36, '40']]) });
-    expect(actions).toEqual([]);
+    expect(actions).toEqual([{ type: 'inbound-skipped', why: 'not-resent', beginSeqNo: 2, endSeqNo: 39, discarded: [], discardedMore: false }]);
     expect(state.nextInSeq).toBe(40);
   });
 
@@ -434,9 +509,10 @@ describe('Sequence Reset from the server', () => {
 
   it('reset mode closes an open gap it jumps over', () => {
     const gapped = step(CONFIG, active, { type: 'message', now: T0, message: inbound('8', 5) }).state;
-    const { state } = step(CONFIG, gapped, { type: 'message', now: T0, message: inbound('4', 1, [[36, '6']]) });
+    const { state, actions } = step(CONFIG, gapped, { type: 'message', now: T0, message: inbound('4', 1, [[36, '6']]) });
     expect(state.gap).toBeNull();
     expect(state.nextInSeq).toBe(6);
+    expect(actions).toMatchObject([{ type: 'inbound-skipped', beginSeqNo: 2, endSeqNo: 5, discarded: [{ seqNum: 5, msgType: '8' }] }]);
   });
 });
 
@@ -462,9 +538,35 @@ describe('Resend Request from the server', () => {
     expect(summary(actions)).toEqual(['send 4', 'outbound-gap-fill', 'send 2']);
   });
 
-  it('for numbers not sent yet is ignored', () => {
+  it('for a range that ends before the last message sent fills only that range', () => {
+    const { state, actions } = step(CONFIG, busy, { type: 'message', now: T0, message: inbound('2', 2, [[7, '2'], [16, '2']]) });
+    expect(actions).toEqual([
+      { type: 'send', out: { msgType: '4', seqNum: 2, possDup: true, body: [[123, 'Y'], [36, '3']] } },
+      { type: 'outbound-gap-fill', beginSeqNo: 2, endSeqNo: 2 },
+    ]);
+    expect(state.nextOutSeq).toBe(5);
+  });
+
+  it.each([
+    ['is missing', []],
+    ['is past the last message sent', [[16, '99']]],
+    ['is the last message sent', [[16, '4']]],
+  ] as Array<[string, FixField[]]>)('whose EndSeqNo %s is filled up to the last message sent', (_name, end) => {
+    const { actions } = step(CONFIG, busy, { type: 'message', now: T0, message: inbound('2', 2, [[7, '3'], ...end]) });
+    expect(sent(actions)[0]).toMatchObject({ msgType: '4', seqNum: 3, body: [[123, 'Y'], [36, '5']] });
+    expect(actions[1]).toEqual({ type: 'outbound-gap-fill', beginSeqNo: 3, endSeqNo: 4 });
+  });
+
+  it('whose EndSeqNo lies before BeginSeqNo is rejected', () => {
+    const { actions } = step(CONFIG, busy, { type: 'message', now: T0, message: inbound('2', 2, [[7, '3'], [16, '2']]) });
+    expect(summary(actions)).toEqual(['send 3']);
+    expect(sent(actions)[0]!.body).toContainEqual([371, '16']);
+    expect(sent(actions)[0]!.body).toContainEqual([373, '5']);
+  });
+
+  it('for numbers not sent yet is not answered, and is reported', () => {
     const { actions } = step(CONFIG, busy, { type: 'message', now: T0, message: inbound('2', 2, [[7, '5'], [16, '0']]) });
-    expect(summary(actions)).toEqual(['warning']);
+    expect(actions).toEqual([{ type: 'resend-request-ignored', beginSeqNo: 5, nextOutSeq: 5 }]);
   });
 
   it('without BeginSeqNo is rejected', () => {
@@ -558,6 +660,28 @@ describe('logout', () => {
     const { actions } = step(CONFIG, stateIn('active'), { type: 'message', now: T0, message: inbound('5', 2, [[58, 'Session closed by the server']]) });
     expect(sent(actions)).toEqual([{ msgType: '5', seqNum: 2, body: [] }]);
     expect(actions[1]).toEqual({ type: 'disconnect', reason: 'server-logout', text: 'Session closed by the server' });
+  });
+});
+
+describe('a Logout this side sends', () => {
+  it('never carries Text (58), which the documentation gives to the server alone', () => {
+    const active = stateIn('active');
+    const later = step(CONFIG, active, { type: 'message', now: T0, message: inbound('0', 2) }).state;
+    const cases: SessionStep[] = [
+      step(CONFIG, active, { type: 'logout', now: T0 }),
+      step(CONFIG, active, { type: 'message', now: T0, message: inbound('5', 2, [[58, 'bye']]) }),
+      step(CONFIG, later, { type: 'message', now: T0, message: inbound('8', 2) }),
+      step(CONFIG, later, { type: 'message', now: T0, message: inbound('4', 2, [[123, 'Y'], [36, '9']]) }),
+      step(CONFIG, active, { type: 'message', now: T0, message: inbound('8', 2, [], { 56: 'demo.sim.9999' }) }),
+      step(CONFIG, active, { type: 'message', now: T0, message: inbound('8', 2, [], { 8: 'FIX.4.2' }) }),
+    ];
+    for (const { actions } of cases) {
+      expect(sent(actions, '5')).toHaveLength(1);
+      expect(sent(actions, '5')[0]!.body).toEqual([]);
+    }
+    // The reason is not lost: it goes to the application instead.
+    expect(cases[2]!.actions.at(-1)).toMatchObject({ type: 'disconnect', text: expect.stringContaining('expected 3') });
+    expect(cases[5]!.actions.at(-1)).toMatchObject({ type: 'disconnect', text: expect.stringContaining('BeginString') });
   });
 });
 

@@ -115,6 +115,64 @@ export class FixLogonError extends CTraderFixError {
 }
 
 /**
+ * Messages from the server are lost for good. Their sequence numbers run from
+ * `beginSeqNo` to `endSeqNo`.
+ *
+ * `why` is `not-resent` when the server answered this client's Resend Request
+ * by moving past them with a Sequence Reset, and `session-ended` when the
+ * session ended while the resend was still awaited.
+ *
+ * `discarded` lists the ones that did reach this client. They arrived ahead of
+ * sequence, so they were held back for the resend and never passed on; the
+ * list gives the MsgType (35) of each. An Execution Report (`8`) in it means
+ * that the state of an order changed and this client did not tell you: ask
+ * again with `orderStatus()`, `massStatus()` and `positions()`.
+ *
+ * What the other numbers in the range were is not known. A server skips
+ * administrative messages such as heartbeats as a matter of course, so a
+ * range with nothing in `discarded` is often harmless.
+ */
+export class FixInboundGapError extends CTraderFixError {
+  override name = 'FixInboundGapError';
+  readonly why: 'not-resent' | 'session-ended';
+  readonly beginSeqNo: number;
+  readonly endSeqNo: number;
+  /** The messages of the range that arrived and were not passed on. */
+  readonly discarded: ReadonlyArray<{ readonly seqNum: number; readonly msgType: string }>;
+  /** True when more arrived than `discarded` lists. */
+  readonly discardedMore: boolean;
+
+  constructor(fields: {
+    why: 'not-resent' | 'session-ended';
+    beginSeqNo: number;
+    endSeqNo: number;
+    discarded: ReadonlyArray<{ readonly seqNum: number; readonly msgType: string }>;
+    discardedMore: boolean;
+  }) {
+    const range =
+      fields.beginSeqNo === fields.endSeqNo
+        ? `message ${fields.beginSeqNo}`
+        : `messages ${fields.beginSeqNo} to ${fields.endSeqNo}`;
+    const cause =
+      fields.why === 'not-resent'
+        ? 'the server moved past them with a Sequence Reset instead of sending them again'
+        : 'the session ended before the server sent them again';
+    const held =
+      fields.discarded.length === 0
+        ? 'None of them had reached this client.'
+        : `Received ahead of sequence and not passed on: ${fields.discarded
+            .map(entry => `${entry.seqNum} (35=${entry.msgType})`)
+            .join(', ')}${fields.discardedMore ? ' and more' : ''}.`;
+    super(`Lost from the server, ${range}: ${cause}. ${held}`);
+    this.why = fields.why;
+    this.beginSeqNo = fields.beginSeqNo;
+    this.endSeqNo = fields.endSeqNo;
+    this.discarded = fields.discarded;
+    this.discardedMore = fields.discardedMore;
+  }
+}
+
+/**
  * No answer arrived in time for a request that changes nothing on the server
  * (symbols, positions, order status, a market data subscription).
  */

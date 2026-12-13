@@ -1,8 +1,9 @@
-export { step, initialSessionState, buildOutboundFields } from './session.js';
+export { step, initialSessionState, buildOutboundFields, MAX_DISCARDED_LISTED } from './session.js';
 export type {
   SessionConfig,
   SessionState,
   SessionStatus,
+  DiscardedMessage,
   SessionInput,
   SessionAction,
   SessionStep,

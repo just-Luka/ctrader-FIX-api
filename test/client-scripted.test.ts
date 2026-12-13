@@ -3,6 +3,7 @@ import { inspect } from 'node:util';
 import {
   CTraderFixError,
   FixBusinessRejectError,
+  FixInboundGapError,
   FixOrderEndedError,
   FixOrderRejectedError,
   FixOutcomeUnknownError,
@@ -407,5 +408,119 @@ describe('what settles an order request', () => {
     expect((error as FixOrderRejectedError).orderId).toBeUndefined();
     expect(seen.errors).toEqual([]);
     expect(seen.reports).toHaveLength(1);
+  });
+});
+
+describe('messages lost between the server and this client', () => {
+  it('reports a report that arrived ahead of sequence and was then skipped by the server', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'D') {
+        // Number 2 is never sent; the report goes out as number 3.
+        s.nextSeq += 1;
+        s.send('8', accepted(message));
+      }
+      // Asked for 2 onwards, the server covers everything with one gap fill.
+      if (message.msgType === '2') s.send('4', [[123, 'Y'], [36, String(s.nextSeq)]], { seq: Number(message.get(7)), possDup: true });
+    });
+    trade = await tradeClientFor(server, { requestTimeoutMs: 300 });
+    const seen = watch(trade);
+    const error = await trade.marketOrder(ORDER).then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixOutcomeUnknownError);
+    expect(seen.reports).toEqual([]);
+
+    expect(seen.errors).toHaveLength(1);
+    const lost = seen.errors[0] as FixInboundGapError;
+    expect(lost).toBeInstanceOf(FixInboundGapError);
+    expect(lost).toMatchObject({ why: 'not-resent', beginSeqNo: 2, endSeqNo: 3, discarded: [{ seqNum: 3, msgType: '8' }] });
+    expect(lost.message).toMatch(/2 to 3/);
+    expect(lost.message).toMatch(/3 \(35=8\)/);
+    expect(trade.isOpen).toBe(true);
+  });
+
+  it('reports what it held back when the connection closes before the resend arrives', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'D') {
+        s.nextSeq += 1;
+        s.send('8', accepted(message));
+      }
+      if (message.msgType === '2') s.drop();
+    });
+    trade = await tradeClientFor(server, { reconnect: false });
+    const seen = watch(trade);
+    const error = await trade.marketOrder(ORDER).then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(FixOutcomeUnknownError);
+    await waitFor(() => seen.closes.length === 1, 1000, 'the close');
+    expect(seen.errors).toHaveLength(1);
+    expect(seen.errors[0]).toMatchObject({ name: 'FixInboundGapError', why: 'session-ended', discarded: [{ seqNum: 3, msgType: '8' }] });
+  });
+
+  it('answers a bounded Resend Request for that range only, and gives up only the order in it', async () => {
+    const orders: import('../src/index.js').FixMessage[] = [];
+    server = await scriptedServer((message, s) => {
+      if (message.msgType !== 'D') return;
+      orders.push(message);
+      if (orders.length < 3) return;
+      // Asks for the first order alone, then answers the other two.
+      s.send('2', [[7, String(orders[0]!.seqNum)], [16, String(orders[0]!.seqNum)]]);
+      s.send('8', accepted(orders[1]!));
+      s.send('8', accepted(orders[2]!));
+    });
+    trade = await tradeClientFor(server);
+    const results = await Promise.all(
+      ['a', 'b', 'c'].map(clOrdId => trade!.marketOrder({ ...ORDER, clOrdId }).then(report => report.execType, (reason: unknown) => reason)),
+    );
+    expect(results[0]).toBeInstanceOf(FixOutcomeUnknownError);
+    expect((results[0] as FixOutcomeUnknownError).cause).toBe('not-resent');
+    expect(results.slice(1)).toEqual(['NEW', 'NEW']);
+    await waitFor(() => server!.of('4').length === 1, 1000, 'the gap fill');
+    const fill = server.of('4')[0]!;
+    expect([fill.seqNum, fill.get(123), fill.get(36)]).toEqual([2, 'Y', '3']);
+  });
+
+  it('reports a Resend Request for messages it never sent', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'AN') s.send('2', [[7, '50'], [16, '0']]);
+    });
+    trade = await tradeClientFor(server, { requestTimeoutMs: 200 });
+    const seen = watch(trade);
+    await trade.positions().catch(() => {});
+    expect(seen.errors).toHaveLength(1);
+    expect(seen.errors[0]!.message).toMatch(/asked for messages from number 50 on.*next number.*3/);
+    expect(server.of('4')).toEqual([]);
+    expect(trade.isOpen).toBe(true);
+  });
+
+  it('answers a Test Request that arrives ahead of sequence', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'AN') {
+        s.nextSeq += 1;
+        s.send('1', [[112, 'T1']]);
+      }
+    });
+    trade = await tradeClientFor(server, { requestTimeoutMs: 200 });
+    await trade.positions().catch(() => {});
+    expect(server.of('0').map(message => message.get(112))).toEqual(['T1']);
+  });
+});
+
+describe('the Logout this client sends', () => {
+  it('has no Text (58), neither on close() nor when it ends the session over a sequence number', async () => {
+    server = await scriptedServer((message, s) => {
+      if (message.msgType === 'AN') s.send('0', [], { seq: 1 });
+    });
+    trade = await tradeClientFor(server, { reconnect: false });
+    const seen = watch(trade);
+    await trade.positions().catch(() => {});
+    await waitFor(() => seen.closes.length === 1, 1000, 'the close');
+    expect(seen.closes[0]).toMatchObject({ reason: 'sequence-too-low', text: 'Received MsgSeqNum 1; expected 2' });
+    await waitFor(() => server!.of('5').length === 1, 1000, 'the Logout');
+    expect(server.of('5')[0]!.has(58)).toBe(false);
+    await server.close();
+
+    server = await scriptedServer();
+    trade = await tradeClientFor(server);
+    await trade.close();
+    expect(server.of('5')).toHaveLength(1);
+    expect(server.of('5')[0]!.has(58)).toBe(false);
   });
 });

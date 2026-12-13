@@ -19,6 +19,7 @@ export {
   FixConnectionError,
   FixLogonError,
   FixTimeoutError,
+  FixInboundGapError,
   FixOutcomeUnknownError,
   FixRejectError,
   FixSessionRejectError,
