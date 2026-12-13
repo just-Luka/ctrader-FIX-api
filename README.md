@@ -124,6 +124,10 @@ connection**, each with a **Copy** button, and a **Change password** button for 
 password. Trading requests cannot be sent with the price connection's credentials, nor the
 other way round.
 
+Each set lists a host name, a port for TLS and one for plain text, a password, and the values
+`SenderCompID`, `TargetCompID` and `SenderSubID`. **Pass them exactly as the window shows
+them**, letter case included.
+
 Symbols are numbers in FIX. The **FIX symbol ID** is at the bottom of each symbol's
 information window, and it **differs between brokers**: look it up, or call `symbols()`, before
 you trade.
@@ -135,6 +139,7 @@ const common = {
   host: process.env.CTRADER_FIX_HOST!,
   senderCompId: process.env.CTRADER_FIX_SENDER_COMP_ID!, // demo.<broker id>.<account number>
   password: process.env.CTRADER_FIX_PASSWORD!,
+  // targetCompId: 'cServer', // if that is how your FIX API window writes it; see below
 };
 
 const quotes = await QuoteClient.connect(common); // TLS, port 5211
@@ -142,8 +147,23 @@ const trade = await TradeClient.connect(common); // TLS, port 5212
 ```
 
 Ports default to 5211 (price) and 5212 (trade) with TLS, and to 5201 and 5202 with
-`tls: false`. Those numbers are not in the Rules of Engagement; they come from a Spotware
-forum post and Spotware's samples. If the FIX API window shows other values, pass `port`.
+`tls: false`. Those are the numbers in the picture of the FIX API window in Spotware's
+documentation ("5211 (SSL), 5201 (Plain text)" and "5212 (SSL), 5202 (Plain text)"); the Rules
+of Engagement themselves name none. If your window shows other values, pass `port`.
+
+**`targetCompId` is the one value to check by hand.** It defaults to `CSERVER`, which is what
+the Rules of Engagement call "the valid value" and what every example message carries. The
+picture of the FIX API window, and Spotware's walkthrough, write it `cServer`. Whether the
+server minds the difference could not be tested here. If your window shows anything other than
+`CSERVER`, pass that: `targetCompId: 'cServer'`. A server that does not accept a Logon may
+close the connection or not answer at all, so a wrong value shows up as a `FixConnectionError`
+or a `FixTimeoutError` from `connect()`, whose message lists what to check.
+
+Values go on the wire as ISO 8859-1. A password, id or label may hold the characters U+0000 to
+U+00FF except U+0001 (the field delimiter), and may not be empty. Anything else is refused
+before a byte is sent, with a `CTraderFixError` that names the option and does not quote its
+value: by `connect()` for the credentials, and by the order methods for `clOrdId`, `label` and
+the other ids, as a rejected promise that uses up no sequence number.
 
 [`examples/demo-account.mjs`](examples/demo-account.mjs) does this against a demo account,
 reading the three values from the environment. It only reads unless you add `--trade` with a
@@ -179,11 +199,18 @@ try {
   await trade.limitOrder({ symbolId: 1, side: 'BUY', quantity: '1000', price: '1.0800', clOrdId: 'my-order-0001' });
 } catch (error) {
   if (error instanceof FixOutcomeUnknownError) {
-    // Do not send it again. Ask first.
-    const state = await trade.orderStatus(error.clOrdId); // rejects if the server never saw it
+    // Do not send it again. Find out first: ask for the order AND look at the positions.
+    const state = await trade.orderStatus(error.clOrdId).catch(reason => reason);
+    const positions = await trade.positions();
   }
 }
 ```
+
+A reject from `orderStatus()` is **not proof that the order was never executed**. It says that
+the server finds no order under that id now. Whether it still finds an order that was filled
+or cancelled at once is not documented, and has not been tried against a real server. So
+compare `positions()` with what you had before, and treat the order as possibly executed until
+both agree that it was not.
 
 ## API at a glance
 
@@ -198,7 +225,7 @@ Both clients are created with `connect(options)`, which resolves once logged on.
 | `tls`, `tlsOptions` | `true` | TLS on; `tlsOptions` goes to `tls.connect` |
 | `username` | last part of `senderCompId` | Tag 553, the account number |
 | `senderSubId` | `QUOTE` or `TRADE` | Tag 50 |
-| `targetCompId` | `CSERVER` | Tag 56 |
+| `targetCompId` | `CSERVER` | Tag 56. Pass it as the FIX API window writes it |
 | `heartbeatIntervalSec` | 30 | Tag 108 |
 | `allowLive` | `false` | Needed for any SenderCompID not starting with `demo.` |
 | `requestTimeoutMs` | 15000 | Wait for the answer to a request |
@@ -215,7 +242,7 @@ Both clients are created with `connect(options)`, which resolves once logged on.
 | `symbol(id)` | One instrument, or `undefined` |
 | `onClose(handler)` | A logged-on session ended; `info.reason`, `info.willReconnect` |
 | `onReconnect(handler)` | Logged on again after a loss |
-| `onError(handler)` | Damaged frames and rejects that belong to no waiting request |
+| `onError(handler)` | What belongs to no waiting request: damaged frames, messages that could not be read, messages from the server that were lost, rejects nobody waits for |
 | `close()` / `logout()` | Logout, then close |
 | `isOpen`, `environment`, `kind` | |
 
@@ -233,7 +260,7 @@ reconnect, subscriptions are renewed.
 
 | Method | Sends | Resolves with |
 |---|---|---|
-| `marketOrder({ symbolId, side, quantity })` | New Order Single, `40=1` | the first Execution Report, normally `NEW` |
+| `marketOrder({ symbolId, side, quantity })` | New Order Single, `40=1` | the `NEW` report, or the `TRADE` report if a fill is the first answer |
 | `limitOrder({ ..., price, expireTime? })` | `40=2` | same |
 | `stopOrder({ ..., stopPrice, expireTime? })` | `40=3` | same |
 | `cancelOrder({ origClOrdId, orderId? })` | Order Cancel Request | the `CANCELED` report |
@@ -247,6 +274,28 @@ Orders also take `clOrdId`, `positionId` (add to an existing position; hedged ac
 and `label`. Time in force is not a parameter: the server ignores tag 59 and derives it, IOC
 for market orders, GTC for limit and stop orders, GTD when `expireTime` is given. Stop loss and
 take profit cannot be set through the FIX API; reports only show them.
+
+`quantity` must be above zero and no finer than 0.01, the precision the Rules of Engagement
+give for OrderQty. Anything else is refused before it is sent.
+
+**What settles an order method.** Only the report that answers the request:
+
+- A new order resolves on `NEW` or `TRADE`. It rejects with `FixOrderRejectedError` on
+  `REJECTED`, and with `FixOrderEndedError` when the first answer is `CANCELED` or `EXPIRED`:
+  the server took the order and ended it, and nothing is working.
+- `cancelOrder` resolves on `CANCELED` and on nothing else; `replaceOrder` on `REPLACED` and
+  on nothing else. A fill that arrives while a cancel is waiting does not resolve the cancel.
+- A report that names the request but says something else settles nothing. That includes an
+  `UNKNOWN` report, one whose ExecType the documentation does not list: this package does not
+  guess what it means. If nothing better follows, the method ends as every unanswered order
+  does, with `FixOutcomeUnknownError`.
+- Every report reaches `onExecution`, whether it settled something or not.
+
+**Answers made of several messages.** `positions()` and `massStatus()` resolve when as many
+reports have arrived as the server announced (tags 727 and 911). If fewer arrive in time they
+reject with `FixTimeoutError`, and `error.partial` holds the ones that did: an incomplete list
+is never handed over as the answer. Only when no report carried a total do they resolve, at
+the end of the wait, with what arrived.
 
 ### Execution reports
 
@@ -272,19 +321,36 @@ decimalToScaled('1.08503', 5); // 108503n, exact: use this for arithmetic
 | Class | Meaning |
 |---|---|
 | `FixOutcomeUnknownError` | An order, cancel or replace was sent and no answer was seen. It **may have been executed**. `clOrdId` names it; `cause` is `timeout`, `disconnected` or `not-resent` |
-| `FixOrderRejectedError` | Execution Report with `150=8`; `text`, `report` |
+| `FixOrderRejectedError` | Execution Report with `150=8`; `text`, `report`, and `orderId` when the server gave one |
+| `FixOrderEndedError` | The first answer to a new order was `150=4` (cancelled) or `150=C` (expired); `text`, `report` |
 | `FixBusinessRejectError` | Business Message Reject (35=j); `text`, `refId`, `refMsgType` |
 | `FixSessionRejectError` | Session Reject (35=3); `text`, `refSeqNum`, `refTagId`, `reason` |
 | `FixOrderCancelRejectError` | Order Cancel Reject (35=9); `text`, `origClOrdId`, `responseTo` |
 | `FixMarketDataRejectError` | Market Data Request Reject (35=Y); `text`, `reason`, `mdReqId` |
 | `FixRequestFailedError` | A Security List or Position Report whose result code says the request was not served; `msgType`, `code` |
 | `FixLogonError` | The server refused the Logon; `text` is its reason |
-| `FixTimeoutError` | A read request (symbols, positions, status, subscribe) got no answer in time |
+| `FixTimeoutError` | A read request (symbols, positions, status, subscribe) got no answer in time, or no answer to the Logon came. `partial` holds an incomplete list of positions or reports |
+| `FixInboundGapError` | Through `onError`: messages from the server are lost for good. `beginSeqNo`, `endSeqNo`, and `discarded`, the ones that had arrived out of order and were not passed on |
 | `FixConnectionError` | Not connected, could not connect, or the connection closed. For an order this means **nothing was sent** |
-| `FixChecksumError`, `FixBodyLengthError`, `FixGarbageError`, `FixParseError` | A damaged frame, reported through `onError` |
+| `FixChecksumError`, `FixBodyLengthError`, `FixGarbageError` | A damaged frame, reported through `onError` |
+| `FixParseError` | Through `onError`: a message from the server that is framed correctly and still cannot be read. As a rejection: an id from your own `generateId` that cannot be written as FIX. It is also what `encodeMessage` throws |
 
 All extend `CTraderFixError`. The reject errors extend `FixRejectError` and carry the server's
 text unchanged in `text`.
+
+### When messages go wrong on the way in
+
+- **A damaged frame** (wrong CheckSum or BodyLength) is reported and not counted. The next
+  good message then shows a gap, and the client asks the server to send again.
+- **A message with a correct length and checksum that cannot be read** is a message all the
+  same, and used up a sequence number. The client answers it with a Reject (35=3), counts it,
+  reports it through `onError`, and carries on. A field with an empty value (`58=`) is not an
+  error: it is read as an empty string.
+- **Messages that arrive ahead of sequence** are held back while the server is asked to send
+  the missing ones again. If the server then skips them, or the session ends first, they are
+  gone, and `onError` gets a `FixInboundGapError` that says which. An Execution Report among
+  them means the state of an order changed without `onExecution` being called: ask again with
+  `orderStatus()`, `massStatus()` and `positions()`.
 
 ### Lower layers
 
@@ -307,19 +373,25 @@ await sim.stop();
 
 Other switches: `silent`, `delayMs`, `dropConnections()`, `skipSequenceNumber()`,
 `garbleNextFrame()`, `rejectNextOrder(text)`, `rejectNextCancel(text)`,
-`sessionRejectNext(msgType, text)`. It is a test tool and a model of the documentation, not
-of any real server's behaviour.
+`sessionRejectNext(msgType, text)`. `sim.log` holds every message read and written. It is a
+test tool and a model of the documentation, not of any real server's behaviour.
 
 ## Secrets
 
 The password (tag 554) is replaced by `***` in debug lines, in the text of every error, and
-when a message object is printed or serialised. The demo example reads credentials from the
-environment; `.env` is in `.gitignore`.
+when a message object is printed or serialised. An error about a value that cannot be sent
+names the option and never quotes the value. The simulator stores a Logon in `sim.log` with
+the password already replaced, and keeps its accounts where printing or serialising the
+simulator does not show them. The demo example reads credentials from the environment; `.env`
+is in `.gitignore`.
 
 ## What is not included
 
 - **A message store and resend of application messages.** When the server asks for a resend,
-  the client answers with a gap fill. That is deliberate: an order is never sent twice.
+  the client answers with a gap fill over the range that was asked for. That is deliberate: an
+  order is never sent twice. An order in that range ends with `FixOutcomeUnknownError`.
+- **A queue for messages that arrive out of order.** They are dropped while the resend is
+  awaited, and reported if the resend does not bring them (see above).
 - **Reconnection of the trade connection by default.** Turn it on with `reconnect: true` if
   you want it; pending requests are still never repeated.
 - **Rate limiting, partial-fill bookkeeping, netted-account logic.** You get the reports as
@@ -329,13 +401,19 @@ environment; `.env` is in `.gitignore`.
 
 ## What is tested
 
-- **485 tests** in 9 files, all against local code: `npm test` needs no network and no
+- **553 tests** in 10 files, all against local code: `npm test` needs no network and no
   credentials.
 - **Codec:** every example message printed in Spotware's documentation is a fixture, with the
   page it came from (45 messages). Round trips, wrong checksums and lengths, frames cut at
-  every byte position, noise before a frame, and a generated property-style test.
+  every byte position, noise before a frame, a large frame delivered one byte at a time, and a
+  generated property-style test.
 - **Session:** a table of state against input: logon, heartbeats, test requests, gaps,
-  duplicates, resend requests, both kinds of sequence reset, silence, and logout.
+  duplicates, messages held back and then skipped, resend requests with and without an end,
+  both kinds of sequence reset, unreadable messages, silence, and logout.
+- **Client against a scripted server that misbehaves** in ways the simulator does not: a
+  message with an empty or unreadable field, a reject that names another request, fewer
+  position or status reports than announced, reports that do not answer the request they name,
+  a rejection without an order id, messages lost behind a gap, a Logon that is never answered.
 - **Client against the simulator over real localhost sockets:** logon and logout on both
   connections, symbols, spot and depth streams, market, limit and stop orders, rejected
   orders, cancel and replace, order status, positions, an answer that never comes, a
@@ -347,8 +425,8 @@ environment; `.env` is in `.gitignore`.
   the missing step.
 - One thing the fixtures showed: none of the documentation's example messages has a correct
   BodyLength and CheckSum as printed. 28 of the 45 verify once `live.` is removed from the
-  CompID, and the encoder reproduces those byte for byte. Details are in
-  [docs/protocol-notes.md](docs/protocol-notes.md).
+  CompID, and 2 more once a stray space is removed from SendingTime; the encoder reproduces
+  those 30 byte for byte. Details are in [docs/protocol-notes.md](docs/protocol-notes.md).
 
 ## Related projects
 

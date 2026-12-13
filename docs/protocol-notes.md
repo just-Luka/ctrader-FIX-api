@@ -15,6 +15,7 @@ Official (Spotware's cTrader help centre):
 | Dictionary | https://help.ctrader.com/fix/FIX44-CSERVER.xml (the published FIX dictionary) |
 | Model | https://help.ctrader.com/fix/communication-model/ |
 | Credentials | https://help.ctrader.com/fix/getting-credentials/ |
+| Window picture | https://help.ctrader.com/fix/img/getting-fix-api-0.png (the picture of the FIX API window on the Credentials page) |
 | FAQ | https://help.ctrader.com/fix/faqs/ |
 | Limits | https://help.ctrader.com/fix/limitations/ |
 | Walkthrough | https://help.ctrader.com/fix/sending-and-receiving-messages/ |
@@ -23,7 +24,7 @@ Secondary (Spotware's own, but not the specification):
 
 | Short name | Address | Licence | Use made of it |
 |---|---|---|---|
-| Forum | https://community.ctrader.com/forum/fix-api/10368 (Spotware post of 14 Oct 2016) | - | port numbers |
+| Forum | https://community.ctrader.com/forum/fix-api/10368 (Spotware post of 14 Oct 2016) | - | port numbers, as a second witness |
 | Python package | https://github.com/spotware/cTraderFixPy | MIT | read for facts; no code copied |
 | C# sample | https://github.com/spotware/FIX-API-Sample | none stated | read for facts; no code copied |
 | QuickFIX/n samples | https://github.com/spotware/quickfixnsamples.net | MIT | read for facts; no code copied |
@@ -49,9 +50,11 @@ within it the field tables win over the examples.
 - The Rules of Engagement give **no host and no port**. The host is per broker and per
   environment and is shown, with the ports, in the FIX API window of the cTrader application.
   (Credentials)
-- Port numbers come from a secondary source. Forum: "For Price Connection Port: 5211 for SSL,
-  5201 remains for plain text" and "For Trade Connection Port: 5212 for SSL, 5202 remains for
-  plain text".
+- The port numbers are in the official documentation all the same, in the Window picture:
+  "Port: 5211 (SSL), 5201 (Plain text)" under Price Connection and "Port: 5212 (SSL), 5202
+  (Plain text)" under Trade Connection.
+- The Forum post says the same: "For Price Connection Port: 5211 for SSL, 5201 remains for
+  plain text" and "For Trade Connection Port: 5212 for SSL, 5202 remains for plain text".
 
 | Connection | Plain TCP | TLS |
 |---|---|---|
@@ -59,7 +62,7 @@ within it the field tables win over the examples.
 | Trade (`TRADE`) | 5202 | 5212 |
 
 - The C# sample connects to 5211 and 5212 with TLS; the Python package's configuration example
-  uses 5201 without TLS. Both agree with the forum post.
+  uses 5201 without TLS. Both agree with the picture and the forum post.
 - This package defaults to TLS and the TLS ports, because the password travels in the Logon
   message. `port` and `tls` override both. The window in the application is the authority.
 
@@ -86,7 +89,12 @@ From the RoE "Standard header" table, in the table's order:
 - `Username` (553) "must contain a numeric trader login value". This package defaults it to
   the last dot-separated part of SenderCompID.
 - "Tags are in the wrong order" is listed as a reason for the server not answering at all
-  (FAQ), so this package writes tags in the documented order.
+  (FAQ), so this package writes tags in the order of the documented tables, the header
+  included: 35, 49, 56, 57, 50, 34, 52.
+- The Window picture shows, for the price connection, "TargetCompID: cServer" and
+  "SenderSubID: QUOTE", and for the trade connection "TargetCompID: cServer" and
+  "SenderSubID: TRADE". Its SenderCompID has two parts (a broker name and a number, with no
+  environment in front). See "Where the sources disagree" for both points.
 
 ## Session messages
 
@@ -99,7 +107,7 @@ All from RoE, "Session messages".
 | Resend Request | `2` | both | 7 BeginSeqNo (R), 16 EndSeqNo (R) |
 | Reject | `3` | both | 45 RefSeqNum (R), 58 Text, 354/355 EncodedTextLen/EncodedText, 371 RefTagID, 372 RefMsgType, 373 SessionRejectReason |
 | Sequence Reset | `4` | both | 123 GapFillFlag, 36 NewSeqNo (R); "can only increase a sequence number" |
-| Logout | `5` | both | 58 Text ("Logon rejection details", server to client only) |
+| Logout | `5` | both | 58 Text ("Logon rejection details. Used only for cTrader-to-client messages as an invalid Logon message response.") |
 | Logon | `A` | client first, server answers | 98 EncryptMethod (R, `0`), 108 HeartBtInt (R, default 30, `0` = no heartbeats), 141 ResetSeqNumFlag (`Y`), 553 Username, 554 Password |
 
 - "All sides of a FIX session should have sequence numbers reset on establishing a FIX
@@ -116,6 +124,11 @@ All from RoE, "Session messages".
 - "When quotes are streaming, it negates the need for the heartbeat to be sent." (FAQ) So the
   price connection may send no heartbeats while prices flow.
 - "If your message is not a valid FIX message, the server will not respond to it." (FAQ)
+- Reject: "Refused messages must be recorded and an increment must be applied to the incoming
+  sequence number." So a message that is refused still counts.
+- GapFillFlag (123) is described in the RoE as "Yes or No" with type String; the Dictionary
+  types it BOOLEAN, whose values are `Y` and `N`. This package sends `Y` and reads only `Y` as
+  a gap fill.
 
 ## Application messages
 
@@ -129,7 +142,7 @@ which is the order this package writes them in.
 | 262 | MDReqID | R | new id to subscribe; the same id again to unsubscribe |
 | 263 | SubscriptionRequestType | R | `1` subscribe, `2` unsubscribe |
 | 264 | MarketDepth | R | `0` depth (full book), `1` spot |
-| 265 | MDUpdateType | R | "Only the Incremental Refresh is supported" (this package sends `1`, as the examples do) |
+| 265 | MDUpdateType | R | "Only the Incremental Refresh is supported" (this package sends `1`, as the examples do). The Dictionary marks it as not required; the RoE table is followed |
 | 267 | NoMDEntryTypes | R | "Always set to `2`" |
 | 269 | MDEntryType | R | `0` bid, `1` offer (both, as a repeating group) |
 | 146 | NoRelatedSym | R | number of symbols |
@@ -192,9 +205,15 @@ client order identifiers (ClOrdID) for all orders."
 ### Order Mass Status Request (35=AF)
 
 584 MassStatusReqID (R), 585 MassStatusReqType (R; only `7`, all orders), 225 IssueDate
-("only orders created before this date"). "The answer will be returned as a number of
+("If set, the response will contain only orders created before this date."). "The answer will be returned as a number of
 Execution Report messages (one for each order), or as a Business Message Reject message if
 no orders are found."
+
+IssueDate is a point where the sources differ. The RoE table types it String, and the RoE
+example sends it as a timestamp
+(`225=20170404-07:20:44.582`) and this package writes it that way, with milliseconds. The
+Dictionary types the field LOCALMKTDATE, which in FIX is a date without a time
+(`YYYYMMDD`). Which of the two the server reads has not been tried.
 
 ### Execution Report (35=8), server to client
 
@@ -257,9 +276,12 @@ They are the test fixtures in `test/fixtures/doc-examples.ts`, each with its pag
 
 - **None of the 45 has a correct BodyLength and CheckSum as printed.**
 - 28 of them verify byte for byte once `live.` is removed from the CompID. They look like real
-  captures taken with a two-part CompID and edited afterwards. The encoder of this package
-  reproduces those 28 exactly from their fields.
-- The other 17 do not verify either way (other fields were edited too).
+  captures taken with a two-part CompID and edited afterwards.
+- The 2 examples of the Walkthrough verify once the space is removed from their SendingTime,
+  which that page prints as `52=20170117- 08:03:04`. They carry the two-part CompID as they
+  stand.
+- The encoder of this package reproduces those 30 exactly from their fields.
+- The other 15 do not verify either way (other fields were edited too).
 
 So the examples are evidence for field order and content, not for framing arithmetic. The
 arithmetic in this package follows FIX 4.4 and is checked against values worked out outside
@@ -269,8 +291,8 @@ the package.
 
 | Point | One source | Another | Followed |
 |---|---|---|---|
-| TargetCompID | RoE: "The valid value is `CSERVER`" | Python package and QuickFIX/n samples use `cServer` | `CSERVER`; overridable; incoming CompIDs are compared without regard to letter case |
-| SenderCompID | RoE: three parts, `live.theBroker.12345` | Model example: `49=theBroker.12345`; the examples' checksums match the two-part form | whatever the application shows is sent unchanged; only a leading `demo.` counts as demo |
+| TargetCompID | RoE: "The valid value is `CSERVER`". Model: "It is the only valid value within cTrader FIX API". Every example message, the 30 that verify included, carries `CSERVER`, as `56` from the client and as `49` from the server | Window picture: "TargetCompID: cServer" for both connections. Walkthrough: "it is provided in the FIX API form of cTrader (usually it is cServer)" and "it will always be cServer", though the comment in its own code says 'Valid value is "CSERVER"'. Python package and QuickFIX/n samples use `cServer` | The default is `CSERVER`, because the specification and the captured messages say so. It is overridable with `targetCompId`, and the README tells the reader to pass what the window shows. Incoming CompIDs are compared without regard to letter case. Whether the server does the same is not known |
+| SenderCompID | RoE: three parts, `live.theBroker.12345` | Model example: `49=theBroker.12345`; the examples' checksums match the two-part form; the Window picture shows a two-part value too | whatever the application shows is sent unchanged; only a leading `demo.` counts as demo, so a two-part id needs `allowLive: true` and has its last part as the default Username |
 | Field order of Market Data Request | RoE table: ... 265, 267, 269, 146, 55 | RoE examples: ... 265, 146, 55, 267, 269 | the table (which is also the FIX 4.4 order) |
 | MDReqID in W and X | RoE tables: required | RoE examples: absent | not relied on; messages are routed by Symbol (55) |
 | Answer to Order Status Request | RoE ExecType list has `I` = Order Status | RoE example answer shows `150=0` | any Execution Report for that ClOrdID answers the request, except a resent one that is not `150=I` |
@@ -278,30 +300,73 @@ the package.
 | Fields of Execution Report | RoE table has neither 41 nor 31 | Dictionary has OrigClOrdID and LastPx; RoE cancel example carries 41 | read when present |
 | MDUpdateAction | RoE: `0`, `2` | Dictionary adds `1` (change) | `1` is handled as a replacement of that entry |
 | Security List example | announces `146=143` | prints 55 symbols | the decoder's group reader reports the mismatch; the fixture test records it |
-| Plain or TLS | Forum: both exist | QuickFIX/n sample notes say plain text only for that sample | TLS by default, plain on request |
+| Plain or TLS | Window picture and Forum: both exist | QuickFIX/n sample notes say plain text only for that sample | TLS by default, plain on request |
+| IssueDate (225) | RoE example: a timestamp | Dictionary: LOCALMKTDATE, a date | the example's form |
+| GapFillFlag (123) | RoE: "Yes or No", String | Dictionary: BOOLEAN | `Y` |
+| MDUpdateType (265) | RoE table: required | Dictionary: not required | always sent |
+| Header order | RoE table: 35, 49, 56, 57, 50, 34, 52; the code on the Walkthrough page writes that order | The request examples show six other orders and never the table's (see below) | the table |
 
 ## What the documentation leaves unsaid, and what this package does
 
 Session layer:
 
-- **Header order.** The header table and the request examples differ slightly. This package
-  writes 35, 49, 56, 34, 52, 57, 50, as every request example does.
-- **SendingTime precision.** The table shows milliseconds, the request examples whole seconds.
-  This package sends milliseconds; ExpireTime is sent with whole seconds as its row says.
-- **SenderSubID.** Optional, but "must be set to QUOTE" on the price connection. This package
-  defaults it to `QUOTE` and `TRADE` respectively.
+- **Header order.** This package writes the order of the header table: 35, 49, 56, 57, 50,
+  34, 52. The examples are no guide. Of the 18 messages a client sends (16 in the RoE, 1 in the
+  Model, 1 in the Walkthrough), none uses the table's order, and between them they show six:
+
+  | Order of the header tags | Examples | Of which verify |
+  |---|---|---|
+  | 35, 49, 56, 34, 52, 57, 50 | 4 (3 in the RoE, 1 in the Walkthrough) | 4 |
+  | 35, 49, 56, 34, 52, 50, 57 | 5 | 5 |
+  | 35, 49, 56, 34, 52, 50 (no 57) | 2 | 2 |
+  | 35, 34, 49, 50, 52, 56, 57 | 5 | 1 |
+  | 35, 34, 49, 52, 56, 57 (no 50) | 1 | 1 |
+  | 35, 34, 49, 57, 50, 52, 56 | 1 (Model) | 0 |
+
+  The ones that verify are byte-exact messages, so a server has at some time been sent five
+  different orders. That suggests the order of these seven tags does not matter to it, as in
+  FIX 4.4, where only 8, 9 and 35 have a fixed place. The table's order is the documented
+  one, and it is the order the code on the Walkthrough page writes. It has not been tried
+  against a server by this package.
+- **SendingTime precision.** The header table shows milliseconds. Of the 16 request examples
+  in the RoE, 6 carry milliseconds and 10 whole seconds. This package sends milliseconds;
+  ExpireTime is sent with whole seconds as its row says.
+- **SenderSubID.** Optional in the table, but "must be set to QUOTE" on the price connection.
+  The Window picture shows `SenderSubID: QUOTE` for the price connection and `SenderSubID:
+  TRADE` for the trade connection, and those are the defaults here.
+- **Logout from the client.** It carries no Text (58): the RoE has that field "only for
+  cTrader-to-client messages". When this package ends a session itself, the reason goes to
+  `onClose` and not onto the wire.
+- **A message that is framed correctly but cannot be read** (an invalid tag, a data field cut
+  short). It used up a sequence number, and the RoE says a refused message is counted. This
+  package answers with a Reject (35=3) carrying RefSeqNum (45), RefMsgType (372) and
+  SessionRejectReason (373: `0` for an invalid tag, `6` for a bad data field) as far as they
+  can be read from the bytes, advances the expected number, and reports the error through
+  `onError`. When not even MsgSeqNum can be read, it is treated like a garbled frame. A field
+  with an empty value (`58=`) is not treated as an error at all: FIX forbids it, a server may
+  send it, and it is read as an empty string. The encoder still refuses to write one.
 - **A gap in what the server sent.** One Resend Request with `7=<expected>` and `16=0`
-  ("everything after"), messages that arrive ahead of sequence are discarded while waiting,
-  and the connection is dropped (`resend-timeout`) when the gap is not filled in time. It is
-  not known whether the real server honours a Resend Request, given that sequence numbers are
-  reset on every logon.
+  ("everything after"). Messages that arrive ahead of sequence are dropped while waiting, in
+  the expectation that the resend brings them again, and the connection is dropped
+  (`resend-timeout`) when the gap is not filled in time. A Test Request that arrives ahead of
+  sequence is answered at once, since administrative messages are not sent a second time. It
+  is not known whether the real server honours a Resend Request, given that sequence numbers
+  are reset on every logon.
+- **Messages the resend does not bring.** When the server answers with a Sequence Reset that
+  moves past sequence numbers, or the session ends with the gap open, `onError` receives a
+  `FixInboundGapError` with the range and with the messages of that range that had arrived
+  and been dropped (number and MsgType, at most 100 listed). Nothing is delivered late.
 - **A sequence number lower than expected.** With PossDupFlag (43=Y) the message is ignored.
-  Without it the session is ended with a Logout saying so (`sequence-too-low`), as FIX 4.4
-  prescribes.
+  Without it the session is ended with a Logout (`sequence-too-low`), as FIX 4.4 prescribes.
 - **A Resend Request from the server.** This package **never sends an application message a
-  second time**. It answers with one Sequence Reset in gap-fill mode covering the whole
-  range. Any order, cancel or replace still waiting in that range is settled with
-  `FixOutcomeUnknownError` (cause `not-resent`).
+  second time**. It answers with one Sequence Reset in gap-fill mode over the range that was
+  asked for: from BeginSeqNo (7) to EndSeqNo (16), or to the last message sent when EndSeqNo
+  is `0`, missing, or beyond it. NewSeqNo (36) is the number after that range. Any order,
+  cancel or replace in the range that is still waiting is settled with
+  `FixOutcomeUnknownError` (cause `not-resent`); one outside the range is left alone. An
+  EndSeqNo below BeginSeqNo is answered with a Reject. A request that begins after the last
+  message sent is not answered and is reported through `onError`: the two sides then disagree
+  about what was sent.
 - **Sequence Reset.** Gap fill (123=Y) must be in sequence itself; reset mode ignores its own
   number. Neither may lower the expected number.
 - **Liveness.** Any received bytes count, not only heartbeats (see FAQ). After the heartbeat
@@ -331,14 +396,37 @@ Requests and answers:
   depth, one without as spot.
 - **Security List.** Assumed to arrive as a single message and to be available on both
   connections (the Python package treats it as common to both).
-- **Mass status.** Reports are collected until TotNumReports (911) is reached. When 911 is
-  missing, what has arrived is returned when the request timeout passes. The "no orders"
-  Business Message Reject is surfaced as `FixBusinessRejectError`.
-- **How a bad order is refused.** The documentation shows both a Business Message Reject
-  (matched by 379) and `150=8`. Both are handled; which one the server uses for which mistake
-  is not documented. A session Reject is matched by RefSeqNum (45).
-- **Order answered.** An order method settles on the first Execution Report for its ClOrdID.
-  For a market order that is `150=0`; the fill follows as a separate report.
+- **Mass status and positions.** Reports are collected until TotNumReports (911), or
+  TotalNumPosReports (727), is reached. When fewer arrive before the request timeout, the
+  request fails with `FixTimeoutError` and the reports that did arrive are on its `partial`:
+  a short list is not returned as if it were whole. When no report carried a total, what has
+  arrived is returned when the timeout passes. The "no orders" Business Message Reject is
+  surfaced as `FixBusinessRejectError`.
+- **How a bad order is refused.** The documentation shows both a Business Message Reject and
+  `150=8`. Both are handled; which one the server uses for which mistake is not documented.
+- **Which request a reject belongs to.** A Business Message Reject is matched by
+  BusinessRejectRefID (379) when it carries one, and by RefSeqNum (45) only when it does not.
+  When it carries RefMsgType (372), the request must be of that type. A reject that names
+  something this client is not waiting for goes to `onError` and settles nothing. A session
+  Reject is matched by RefSeqNum (45), with the same check of 372.
+- **A rejection without OrderID.** The table marks OrderID (37) as required on every
+  Execution Report. A report with `150=8` is read without it all the same, so that a refusal
+  is never dropped for a missing field; any other report without 37 is an error.
+- **Order answered.** An order method settles only on the report that answers it: a new order
+  on `150=0` or `150=F`, a cancel on `150=4`, a replace on `150=5`; `150=8` rejects any of
+  them. For a market order the first report is expected to be `150=0`, with the fill
+  following as a separate report. When the first report for a new order is `150=4` or `150=C`
+  the method rejects with `FixOrderEndedError`. A report with any other ExecType for that
+  ClOrdID, documented or not, settles nothing and only reaches `onExecution`; the method then
+  ends with `FixOutcomeUnknownError` if nothing else arrives. It is assumed, from the cancel
+  and replace examples, that the server puts the ClOrdID of the cancel or replace request in
+  tag 11 of its answer.
+- **Order quantity.** "A maximum precision is 0.01" is all the RoE says. This package refuses
+  a quantity that is not above zero or is finer than 0.01 before sending it. Limits per
+  symbol (minimum, step) are not documented and not checked.
+- **Characters.** The RoE does not name a character set. This package writes and reads
+  ISO 8859-1, one byte per character, and refuses, before sending, any value with a character
+  above U+00FF, with the delimiter U+0001, or with no characters at all.
 - **ClOrdID format and length limits.** Not documented. The default generator makes 12
   characters of letters and digits.
 - **Partial fills, order of reports, behaviour around market close, netted accounts.** Not
@@ -357,9 +445,19 @@ of the documentation, not that the reading is right.
 
 - No message of this package has been sent to a real cTrader server.
 - Host names, ports and TLS behaviour of real servers.
-- Whether the real server accepts the header order, millisecond SendingTime and the default
-  SenderSubID used here.
-- Whether the real server sends or honours Resend Request and Sequence Reset.
+- Whether the real server accepts the header order of the table, which no example message
+  uses, millisecond SendingTime and the default SenderSubID used here.
+- **Which spelling of TargetCompID the real server wants**, `CSERVER` as in the specification
+  or `cServer` as in the picture of the FIX API window, and whether it minds the letter case.
+- **What a reject from `orderStatus()` means.** It is not known whether the server still
+  finds an order that was filled, cancelled or expired, so a reject does not show that an
+  order was never executed. The README says to compare `positions()` as well.
+- Whether IssueDate (225) is read as a timestamp, as sent here, or as a date.
+- Whether the real server sends or honours Resend Request and Sequence Reset, and how it
+  takes a Reject (35=3) from a client.
+- Whether the server ever sends a field with an empty value, an Execution Report with
+  `150=8` and no OrderID, or `150=4` or `150=C` as the first answer to a new order. The
+  client is prepared for each; none is documented.
 - Every row of "What the documentation leaves unsaid".
 
 `examples/demo-account.mjs` is the script for finding out, against a demo account.
