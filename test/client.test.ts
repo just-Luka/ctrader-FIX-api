@@ -915,6 +915,9 @@ describe('heartbeats and silence', () => {
     await waitFor(() => sim.received('0').length >= 1, 2500, 'a heartbeat from the client');
     expect(trade.isOpen).toBe(true);
 
+    // The client counts silence from the last message it received, so make that moment known:
+    // one answered request, and the server goes quiet before it can send anything else.
+    await trade.positions();
     sim.faults.silent = true;
     const quietSince = Date.now();
     await waitFor(() => sim.received('1').length === 1, 3000, 'the test request');
