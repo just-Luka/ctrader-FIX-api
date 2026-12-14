@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-label="ctrader-fix-api: a typed TypeScript client for the cTrader FIX API, with a built-in simulator">
+<rect x="1" y="1" width="1278" height="318" rx="16" fill="#0d1117" stroke="#30363d" stroke-width="2"/>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
+<text x="56" y="108" font-size="46" font-weight="700" fill="#e6edf3">ctrader-fix-api</text>
+<text x="56" y="150" font-size="19" fill="#8b949e" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">Typed TypeScript client for the</text>
+<text x="56" y="176" font-size="19" fill="#8b949e" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">cTrader FIX API, with a simulator.</text>
+<rect x="56" y="210" width="410" height="44" rx="8" fill="#161b22" stroke="#30363d"/>
+<text x="74" y="238" font-size="17" fill="#8b949e">$ <tspan fill="#e6edf3">node examples/sim-market-order.mjs</tspan></text>
+<text x="56" y="286" font-size="14" fill="#8b949e" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">Zero runtime dependencies · FIX 4.4 · MIT</text>
+
+<rect x="520" y="40" width="712" height="240" rx="12" fill="#161b22" stroke="#30363d"/>
+<line x1="800" y1="40" x2="800" y2="240" stroke="#30363d"/>
+<line x1="520" y1="240" x2="1232" y2="240" stroke="#30363d"/>
+
+<text x="544" y="68" font-size="12" font-weight="700" fill="#58a6ff" letter-spacing="1.2">EURUSD DEPTH</text>
+<g font-size="15">
+<text x="544" y="98" font-size="12" font-weight="700" fill="#f85149">ASK</text><text x="610" y="98" fill="#f85149">1.08501</text><text x="776" y="98" fill="#8b949e" text-anchor="end">3 000 000</text>
+<text x="544" y="122" font-size="12" font-weight="700" fill="#f85149">ASK</text><text x="610" y="122" fill="#f85149">1.08500</text><text x="776" y="122" fill="#8b949e" text-anchor="end">2 000 000</text>
+<text x="544" y="146" font-size="12" font-weight="700" fill="#f85149">ASK</text><text x="610" y="146" fill="#f85149">1.08499</text><text x="776" y="146" fill="#8b949e" text-anchor="end">1 000 000</text>
+<text x="544" y="176" font-size="12" font-weight="700" fill="#3fb950">BID</text><text x="610" y="176" fill="#3fb950">1.08496</text><text x="776" y="176" fill="#8b949e" text-anchor="end">1 000 000</text>
+<text x="544" y="200" font-size="12" font-weight="700" fill="#3fb950">BID</text><text x="610" y="200" fill="#3fb950">1.08495</text><text x="776" y="200" fill="#8b949e" text-anchor="end">2 000 000</text>
+<text x="544" y="224" font-size="12" font-weight="700" fill="#3fb950">BID</text><text x="610" y="224" fill="#3fb950">1.08494</text><text x="776" y="224" fill="#8b949e" text-anchor="end">3 000 000</text>
+</g>
+<line x1="544" y1="156" x2="776" y2="156" stroke="#30363d" stroke-dasharray="4 5"/>
+
+<text x="824" y="68" font-size="12" font-weight="700" fill="#d29922" letter-spacing="1.2">A MARKET ORDER</text>
+<rect x="824" y="84" width="76" height="26" rx="7" fill="#58a6ff" fill-opacity="0.14" stroke="#58a6ff" stroke-opacity="0.5"/>
+<text x="862" y="102" font-size="12" font-weight="700" fill="#58a6ff" text-anchor="middle">NEW</text>
+<text x="914" y="102" font-size="14" fill="#e6edf3">order 1001 · filled 0 of 10000</text>
+<rect x="824" y="122" width="76" height="26" rx="7" fill="#3fb950" fill-opacity="0.16" stroke="#3fb950" stroke-opacity="0.5"/>
+<text x="862" y="140" font-size="12" font-weight="700" fill="#3fb950" text-anchor="middle">FILLED</text>
+<text x="914" y="140" font-size="14" fill="#e6edf3">filled 10000 of 10000 at 1.08503</text>
+<line x1="824" y1="164" x2="1208" y2="164" stroke="#30363d" stroke-dasharray="4 5"/>
+<text x="824" y="190" font-size="11" font-weight="700" fill="#8b949e" letter-spacing="1.2">POSITION 1001</text>
+<text x="824" y="216" font-size="15" font-weight="700" fill="#e6edf3">BUY 10000 of symbol 1 at 1.08503</text>
+
+<text x="544" y="265" font-size="12" fill="#8b949e">output of the two examples, run against the built-in simulator</text>
+</g>
+</svg>

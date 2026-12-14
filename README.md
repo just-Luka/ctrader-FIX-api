@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/just-Luka/ctrader-FIX-api/main/.github/banner.svg" alt="ctrader-fix-api: a typed TypeScript client for the cTrader FIX API, with a built-in simulator" width="100%">
+</p>
+
 # ctrader-fix-api
 
 A typed TypeScript client for the [cTrader FIX API](https://help.ctrader.com/fix/), for Node.
